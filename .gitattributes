@@ -1,0 +1,7 @@
+# Normalise line endings; keep the Gradle wrapper scripts runnable on every OS.
+* text=auto
+gradlew text eol=lf
+*.bat text eol=crlf
+*.jar binary
+*.png binary
+*.aar binary
