@@ -166,44 +166,17 @@ app/src/main/java/com/feneksxx/glyphcomposite/
 └── MainActivity.java               Settings UI
 ```
 
-## What's new in 2.2
-
-- **New "%" sign** for the Glyph Button long press: 7×7 LEDs, two small rings joined by a clean 45° slash. With the dot font the rings are round.
-- **Every battery style is exactly 9 LEDs wide and centred** (columns 8–16), in every size. The icon lost one cell (a 6-cell body plus the contact, now centred on the middle column); the large Line and the large Segments (1×3 LEDs per block) were narrowed to match.
-- **A new Medium battery size** for Line and Segments: the clock stays large and the battery is three LEDs tall (Segments become 1×3 blocks), on the rows 17–19, with exactly one empty row above it and one below it, halfway between the clock and the visualizer. The Icon has only two sizes: its small battery is already three LEDs tall, so a medium one would be the same picture. The other sizes were checked too: in every style and size the empty rows above and below the battery are equal. Existing settings are kept (the old Large is still Large).
-- **The Arc battery style was removed**, three styles remain: Line, Icon and Segments. Anyone who had the Arc is switched to the Line.
-- **Endings land exactly on the dots.** With two or three waiting notifications every animation (ring, heart and the small ones) still shrinks into the middle dot, and the side dots then slide out of it onto LEDs 10 and 14, arriving exactly as the ending finishes. The endings are a little longer (1.6 s and 2.2 s) so the motion is easy to follow.
-- **The phone and the in-app preview now play the same thing**, including the dots. The preview, with its shorter flash, walks through 1, 2 and 3 waiting notifications, one per loop, and ends in each of them just as smoothly as the real animation.
-- **Long press**: the card now has just two controls, a button that shows what it does and a switch that turns it on or off (on by default). The switch for mirroring the preview to the back of the phone was removed, together with the code behind it.
-- **Picking a notification style plays it on the back of the phone.** Tapping a style, the smoothing or the invert / clock-guard switches now plays the animation on the real matrix (with a 4.5 s flash), the same way the test button does. It needs Glyph Composite to be the toy selected with the Glyph Button; if it is not, the preview says so. Nothing's SDK gives a toy priority over anything an app draws, which is why the app cannot show it any other way.
-- **The in-app preview no longer cuts the ending off.** It used to leave the notification scene after 4 s, half way into the return to the dot; it now plays the whole loop.
-- **The small styles end more smoothly.** The ring that flies into the dot is drawn at sub-pixel positions, so the 3×3 pixels around the dot no longer go almost dark before the dot lights up.
-- **The dot after a test notification fades out on time** instead of staying lit until the next minute change, and the last frame of every ending is always drawn.
-- Screenshots in `docs/` were redrawn with the current renderer (new "%" sign and battery pictures).
-- **The large battery while charging is off by default.** Existing installs are set to off once on update.
-
-## What's new in 2.1
-
-- **Smooth endings**: every notification animation now finishes by flowing into the notification dot, and the dot lights up only once the animation has reached it. The same timeline drives the phone and the in-app preview, and the preview no longer jumps when it loops.
-- **Four battery styles** (Line, Icon, Segments, Arc), each in a small and a large size; the size decides whether the clock stays large or shrinks.
-- **Heart** sits one LED lower, leaving the top row free for its glow.
-- **Brightness sliders** moved into the card of the thing they control (clock, battery, visualizer, volume, notification dot and flash). Overall brightness and the profiles stay at the top.
-- The Do Not Disturb preview now shows what really happens: no flash, only the quiet dot.
-- A new notification arriving while a flash is playing keeps the shape instead of collapsing it to a point.
-
 ## What's new in 2.0
 
-- **Five new notification animations**: Ring (Spin, Heartbeat, Chase, Fill) and Heart (a small heart above the clock that grows out of the dot, beats twice with a soft halo while a light runs round its outline, and shrinks back into the dot), with smoothing, inversion and clock protection options.
-- **Glyph Button long press**: battery percentage in the big clock font for 4 seconds.
-- **Clock options**: 12h/24h/system time format and a blinking colon.
-- **Charging layouts**: a travelling highlight, a breathing icon outline, a slow pulse when full.
-- **Do Not Disturb** quiet mode: the dot stays, the flash is skipped.
-- **Live previews** for every setting, plus mirroring to the real matrix.
-- **One renderer** for the matrix and the in-app previews, so they always match.
-- **Adaptive launcher icon** with themed-icon support.
-- **English by default**, with a full Russian translation.
-- Leaner build: an unused AndroidX dependency is gone.
-
+- **Notification animations:** Ring (Spin, Heartbeat, Chase and Fill) and Heart, with smoothing, inversion and clock protection controls.
+- **Smoother notification endings:** animations flow into the notification dot; the phone and in-app preview use the same timing for one, two or three waiting notifications.
+- **Notification controls:** choose apps, test the animation, use a quiet dot in Do Not Disturb, and preview style changes on the Glyph Matrix when this toy is selected.
+- **Battery display:** Line, Icon and Segments styles, centred layouts, and small, medium or large sizes where supported. Arc was removed; existing Arc selections switch to Line.
+- **Charging animations:** a moving highlight while charging and a gentle pulse when full. Compact charging mode is enabled by default.
+- **Clock options:** three pixel fonts, 12/24-hour or system format, optional blinking colon, and battery percentage on Glyph Button long press.
+- **Brightness controls:** overall and per-component brightness sliders.
+- **Updated app experience:** English and Russian interface, adaptive themed icon, and matching live previews for the phone and app.
+- Screenshots in `docs/` show the current renderer.
 ## License
 
 Glyph Composite is released under the [MIT License](LICENSE).
