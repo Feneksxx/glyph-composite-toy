@@ -21,6 +21,7 @@ import android.os.Looper;
 import android.os.Message;
 import android.os.Messenger;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.text.format.DateFormat;
 import android.util.Log;
 
@@ -52,8 +53,20 @@ public class CompositeGlyphToyService extends Service {
     private static final long POWER_SAVE_ANIMATION_FRAME_DELAY_MS = 111L;
     private static final long COMPACT_CHARGING_FRAME_DELAY_MS = 166L;
     private static final long OVERLAY_ANIMATION_FRAME_DELAY_MS = 50L;
-    private static final long NOTIFICATION_WAKE_LOCK_MS = 12_000L;
+    private static final long STATUS_FADE_IN_MS = 250L;
+    private static final long STATUS_FADE_OUT_MS = 450L;
+    /** Flash 10 s + return 2.2 s, with a margin so the CPU never sleeps in the middle of it. */
+    private static final long NOTIFICATION_WAKE_LOCK_MS = 16_000L;
+    /** Asking Android what is playing is a binder call; once per half second is plenty. */
+    private static final long MUSIC_CHECK_CACHE_MS = 500L;
     private static final int SDK_INTENSITY_SCALE = 16; // GlyphMatrixUtils maps 0..255 -> 0..4080
+
+    /** True while the system has this toy bound, i.e. while it is the one selected on the Glyph Button. */
+    private static volatile boolean toyActive;
+
+    static boolean isActive() {
+        return toyActive;
+    }
 
     private final GlyphSettings settings = new GlyphSettings();
     private final GlyphCompositeRenderer renderer = new GlyphCompositeRenderer();
@@ -82,6 +95,9 @@ public class CompositeGlyphToyService extends Service {
     private float dotVolumeLevel = 0f;
     private long dotVolumeAnimationStarted = 0L;
     private long statusOverlayUntil = 0L;
+    private long statusOverlayStart = 0L;
+    private long musicCheckedAt = 0L;
+    private boolean musicPlayingCached;
 
     private int batteryLevel;
     private boolean batteryCharging;
@@ -98,6 +114,7 @@ public class CompositeGlyphToyService extends Service {
     private boolean screenReceiverRegistered;
     private boolean timeTickReceiverRegistered;
     private long nextManagerReconnectAt;
+    private boolean notificationWasMoving;
     private long cachedClockMinute = Long.MIN_VALUE;
     private String cachedClockText = "";
     private String cachedDateText = "";
@@ -130,6 +147,7 @@ public class CompositeGlyphToyService extends Service {
             new AudioManager.AudioPlaybackCallback() {
                 @Override public void onPlaybackConfigChanged(
                         List<AudioPlaybackConfiguration> configs) {
+                    musicCheckedAt = 0L;
                     requestRenderNow();
                 }
             };
@@ -201,10 +219,15 @@ public class CompositeGlyphToyService extends Service {
         @Override public void run() {
             if (serviceDestroyed) return;
             long delay = 1500L;
+            final long frameStarted = SystemClock.uptimeMillis();
             try {
                 if (glyphConnected) {
                     renderFrame();
                     delay = nextFrameDelayMs();
+                    if (delay <= 120L) {
+                        // Animation: keep an even rhythm instead of "work time + delay".
+                        delay = Math.max(8L, delay - (SystemClock.uptimeMillis() - frameStarted));
+                    }
                 } else if (!glyphInitInProgress && !managerInitialized
                         && System.currentTimeMillis() >= nextManagerReconnectAt) {
                     nextManagerReconnectAt = System.currentTimeMillis() + 1500L;
@@ -219,6 +242,7 @@ public class CompositeGlyphToyService extends Service {
     };
 
     @Override public IBinder onBind(Intent intent) {
+        toyActive = true;
         if (!glyphConnected && !glyphInitInProgress) initGlyph();
         return serviceMessenger.getBinder();
     }
@@ -253,12 +277,14 @@ public class CompositeGlyphToyService extends Service {
     }
 
     @Override public boolean onUnbind(Intent intent) {
+        toyActive = false;
         teardownGlyphConnection(true);
         releaseNotificationWakeLock();
         return false;
     }
 
     @Override public void onDestroy() {
+        toyActive = false;
         serviceDestroyed = true;
         teardownGlyphConnection(false);
         if (volumeReceiverRegistered) {
@@ -383,31 +409,26 @@ public class CompositeGlyphToyService extends Service {
     }
 
     private void handleLongPress() {
-        if (preferences == null) {
-            preferences = getSharedPreferences(GlyphSettings.PREFS, MODE_PRIVATE);
-        }
-        settings.load(preferences);
+        // The only long-press action: the battery percent for a few seconds (can be switched off).
+        if (!preferences.getBoolean(GlyphSettings.LONG_PRESS_BATTERY, true)) return;
         long now = System.currentTimeMillis();
-        switch (settings.longPressAction) {
-            case GlyphSettings.LONG_PRESS_DISMISS_DOT:
-                GlyphNotificationListener.dismissCurrentGlyph();
-                break;
-            case GlyphSettings.LONG_PRESS_TOGGLE_VISUALIZER:
-                preferences.edit()
-                        .putBoolean(GlyphSettings.VISUALIZER_ENABLED, !settings.visualizerEnabled)
-                        .apply();
-                settings.load(preferences);
-                break;
-            case GlyphSettings.LONG_PRESS_CYCLE_PROFILE:
-                GlyphSettings.applyProfile(preferences, settings.nextProfile());
-                settings.load(preferences);
-                break;
-            case GlyphSettings.LONG_PRESS_STATUS:
-            default:
-                statusOverlayUntil = now + STATUS_OVERLAY_HOLD_MS;
-                break;
-        }
+        statusOverlayStart = now;
+        statusOverlayUntil = now + STATUS_OVERLAY_HOLD_MS;
         requestRenderNow();
+    }
+
+    private float statusAlpha(long now) {
+        if (now >= statusOverlayUntil) return 0f;
+        float in = Math.min(1f, Math.max(0f, (now - statusOverlayStart) / (float) STATUS_FADE_IN_MS));
+        float out = Math.min(1f, Math.max(0f, (statusOverlayUntil - now) / (float) STATUS_FADE_OUT_MS));
+        float k = Math.min(in, out);
+        return k * k * (3f - 2f * k);
+    }
+
+    private boolean statusFading(long now) {
+        return now < statusOverlayUntil
+                && (now < statusOverlayStart + STATUS_FADE_IN_MS
+                || now >= statusOverlayUntil - STATUS_FADE_OUT_MS);
     }
 
     private void requestRenderNow() {
@@ -467,12 +488,13 @@ public class CompositeGlyphToyService extends Service {
         frameInput.clockText = cachedClockText;
         frameInput.dateText = cachedDateText;
         frameInput.colonVisible = !settings.blinkColon || !screenInteractive
-                || (nowMs % 1000L) < 500L;
+                || (nowMs % (2 * GlyphSettings.COLON_HALF_PERIOD_MS)) < GlyphSettings.COLON_HALF_PERIOD_MS;
         frameInput.showClock = true;
         frameInput.showBattery = true;
         frameInput.showVolume = nowMs < volumeIndicatorUntil && audioManager != null;
         frameInput.showVisualizer = true;
         frameInput.showNotifications = true;
+        frameInput.statusAlpha = statusAlpha(nowMs);
         frameInput.showStatusOverlay = nowMs < statusOverlayUntil;
 
         frameInput.batteryLevel = batteryLevel;
@@ -491,11 +513,13 @@ public class CompositeGlyphToyService extends Service {
         frameInput.visualizerSeconds = visualizerStartNanos != 0L
                 ? (nowNanos - visualizerStartNanos) / 1_000_000_000.0 : 0.0;
 
-        frameInput.notificationFlashAlpha = GlyphNotificationListener.notificationFlashAlpha();
+        // One timestamp for all three, so the flash, its ending and the dot always agree.
+        frameInput.notificationFlashAlpha = GlyphNotificationListener.notificationFlashAlpha(nowMs);
         frameInput.notificationEndingProgress =
-                GlyphNotificationListener.notificationEndingProgress();
-        frameInput.notificationDotAlpha = GlyphNotificationListener.notificationDotAlpha();
-        frameInput.notificationActiveCount = GlyphNotificationListener.activeNotificationCount();
+                GlyphNotificationListener.notificationEndingProgress(nowMs);
+        frameInput.notificationDotAlpha = GlyphNotificationListener.notificationDotAlpha(nowMs);
+        frameInput.notificationActiveCount = GlyphNotificationListener.notificationDotCount(nowMs);
+        frameInput.notificationDotSpread = GlyphNotificationListener.notificationDotSpread(nowMs);
 
         int[] rawPixels = renderer.render(settings, frameInput);
         if (hasSubmittedFrame && Arrays.equals(rawPixels, submittedPixels)) return;
@@ -548,22 +572,37 @@ public class CompositeGlyphToyService extends Service {
     private long nextFrameDelayMs() {
         long now = System.currentTimeMillis();
         boolean powerSave = powerManager != null && powerManager.isPowerSaveMode();
+        final boolean notificationMoving = GlyphNotificationListener.isNotificationAnimating(now);
+        if (notificationWasMoving && !notificationMoving) {
+            // The last frame of a flash (or of a fading dot) can be drawn a few milliseconds
+            // before its end. One more frame makes sure the matrix is left in the final picture,
+            // with the dots exactly on their LEDs, instead of a hair before it.
+            notificationWasMoving = false;
+            return 60L;
+        }
+        notificationWasMoving = notificationMoving;
+        if (statusFading(now)) return 50L;
         if (!powerSave && GlyphOverlayAnimations.isOverlayStyle(settings.notificationStyle)
-                && GlyphNotificationListener.shouldShowNotificationFlash()) {
+                && notificationMoving) {
             return OVERLAY_ANIMATION_FRAME_DELAY_MS;
         }
         if (settings.visualizerEnabled && (isVisualizerActive() || visualizerEnvelope >= 0.02f)) {
             return powerSave ? POWER_SAVE_ANIMATION_FRAME_DELAY_MS : ANIMATION_FRAME_DELAY_MS;
         }
-        if (GlyphNotificationListener.shouldShowNotificationFlash()) {
+        if (notificationMoving) {
+            // Also covers the dot appearing and fading out, which used to get no frames at all.
             return powerSave ? POWER_SAVE_ANIMATION_FRAME_DELAY_MS : ANIMATION_FRAME_DELAY_MS;
         }
         if (now < volumeIndicatorUntil) {
             return powerSave ? 160L : (screenInteractive ? 80L : 120L);
         }
         if (batteryCharging) {
-            if (settings.compactCharging && batteryLevel < 100) {
-                // In compact charging mode only the 3 Hz highlight moves; no need for 12.5 FPS.
+            if (!GlyphBatteryStyles.layout(settings.batteryStyle,
+                    settings.chargingLargeBattery
+                            ? GlyphBatteryStyles.SIZE_LARGE : settings.batterySize).pulsingFrame
+                    && batteryLevel < 100) {
+                // Only the 3 Hz highlight moves (the icon's outline also breathes smoothly and
+                // the full-charge pulse is smooth, those keep the higher frame rate).
                 if (batteryLevel <= 0) {
                     long untilNextMinute = 60_000L - (now % 60_000L);
                     return Math.max(1_000L, untilNextMinute + 30L);
@@ -575,14 +614,15 @@ public class CompositeGlyphToyService extends Service {
 
         long delay;
         if (now < statusOverlayUntil) {
-            delay = Math.max(100L, statusOverlayUntil - now + 20L);
+            delay = Math.max(50L, statusOverlayUntil - STATUS_FADE_OUT_MS - now);
         } else {
             long untilNextMinute = 60_000L - (now % 60_000L);
             delay = Math.max(1_000L, untilNextMinute + 30L);
         }
         if (settings.blinkColon && screenInteractive) {
-            long untilHalfSecond = 500L - (now % 500L);
-            delay = Math.min(delay, Math.max(50L, untilHalfSecond + 10L));
+            long half = GlyphSettings.COLON_HALF_PERIOD_MS;
+            long untilToggle = half - (now % half);
+            delay = Math.min(delay, Math.max(50L, untilToggle + 10L));
         }
         return delay;
     }
@@ -595,6 +635,16 @@ public class CompositeGlyphToyService extends Service {
     }
 
     private boolean isMusicPlayingNow() {
+        long now = SystemClock.elapsedRealtime();
+        if (musicCheckedAt != 0L && now - musicCheckedAt < MUSIC_CHECK_CACHE_MS) {
+            return musicPlayingCached;
+        }
+        musicPlayingCached = queryMusicPlayingNow();
+        musicCheckedAt = now;
+        return musicPlayingCached;
+    }
+
+    private boolean queryMusicPlayingNow() {
         if (audioManager == null) return false;
         boolean streamActive;
         try {

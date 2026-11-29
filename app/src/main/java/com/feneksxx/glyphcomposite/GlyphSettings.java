@@ -17,11 +17,16 @@ final class GlyphSettings {
     static final String NOTIFICATION_BRIGHTNESS = "notification_brightness";
     static final String NOTIFICATION_FLASH_BRIGHTNESS = "notification_flash_brightness";
 
+    /** Pre-4.0 keys, only read to carry old settings over to the battery style and size. */
     static final String LARGE_CLOCK = "large_clock";
+    static final String COMPACT_CHARGING_BATTERY = "compact_charging_battery";
+
+    static final String BATTERY_STYLE = "battery_style";
+    static final String BATTERY_SIZE = "battery_size";
+    static final String CHARGING_LARGE_BATTERY = "charging_large_battery";
     static final String CLOCK_FONT = "clock_font";
     static final String CLOCK_TIME_FORMAT = "clock_time_format";
     static final String CLOCK_BLINK_COLON = "clock_blink_colon";
-    static final String COMPACT_CHARGING_BATTERY = "compact_charging_battery";
 
     static final String VISUALIZER_ENABLED = "visualizer_enabled";
     static final String VISUALIZER_SCREEN_ON = "visualizer_screen_on";
@@ -37,8 +42,7 @@ final class GlyphSettings {
     static final String NOTIFICATION_PACKAGES = "notification_packages";
     static final String NOTIFICATION_NONE = "__none__";
 
-    static final String LONG_PRESS_ACTION = "long_press_action";
-    static final String LIVE_DEVICE_PREVIEW = "live_device_preview";
+    static final String LONG_PRESS_BATTERY = "long_press_battery";
     static final String LANGUAGE = "language";
     static final String LANGUAGE_SYSTEM = "system";
     static final String SETTINGS_VERSION = "settings_version";
@@ -52,11 +56,9 @@ final class GlyphSettings {
     static final int TIME_FORMAT_24H = 1;
     static final int TIME_FORMAT_12H = 2;
 
-    static final int LONG_PRESS_STATUS = 0;
-    static final int LONG_PRESS_DISMISS_DOT = 1;
-    static final int LONG_PRESS_TOGGLE_VISUALIZER = 2;
-    static final int LONG_PRESS_CYCLE_PROFILE = 3;
 
+    /** The clock colon is lit for this long, then dark for the same time. */
+    static final long COLON_HALF_PERIOD_MS = 1000L;
     static final int MAX_BRIGHTNESS = 180;
     static final int MIN_MASTER_BRIGHTNESS = 18; // 10% floor prevents accidental blackout
     static final int DEFAULT_BRIGHTNESS = 120;
@@ -67,7 +69,7 @@ final class GlyphSettings {
     static final int PROFILE_NOTHING = 1;
     static final int PROFILE_BRIGHT = 2;
 
-    private static final int CURRENT_VERSION = 3;
+    private static final int CURRENT_VERSION = 8;
 
     int master = DEFAULT_MASTER_BRIGHTNESS;
     int clock = DEFAULT_BRIGHTNESS;
@@ -77,8 +79,12 @@ final class GlyphSettings {
     int notification = DEFAULT_BRIGHTNESS;
     int flash = DEFAULT_BRIGHTNESS;
 
-    boolean largeClock = true;
-    boolean compactCharging = true;
+    /** One of {@link GlyphBatteryStyles}: LINE, ICON, SEGMENTS. */
+    int batteryStyle = GlyphBatteryStyles.STYLE_LINE;
+    /** SMALL and MEDIUM keep the clock large, LARGE shrinks it to make room for a bigger battery. */
+    int batterySize = GlyphBatteryStyles.SIZE_SMALL;
+    /** While charging, switch to the large battery (and the small clock). */
+    boolean chargingLargeBattery = false;
     int font = DEFAULT_CLOCK_FONT;
     int clockTimeFormat = TIME_FORMAT_SYSTEM;
     boolean blinkColon = false;
@@ -95,8 +101,8 @@ final class GlyphSettings {
     boolean clockGuard = true;
     boolean respectDnd = false;
 
-    int longPressAction = LONG_PRESS_STATUS;
-    boolean liveDevicePreview = false;
+    /** A long press on the Glyph Button shows the battery percent (on by default). */
+    boolean longPressBattery = true;
 
     static void migrate(SharedPreferences preferences) {
         if (preferences == null) return;
@@ -115,6 +121,46 @@ final class GlyphSettings {
         if (!preferences.contains(CLOCK_FONT)) {
             editor.putInt(CLOCK_FONT, DEFAULT_CLOCK_FONT);
         }
+        if (version < 4) {
+            // The battery became a style plus a size. Keep what the old settings looked like:
+            // a large clock showed a thin bar, a small clock showed a battery icon.
+            boolean largeClock = preferences.getBoolean(LARGE_CLOCK, true);
+            if (!preferences.contains(BATTERY_STYLE)) {
+                editor.putInt(BATTERY_STYLE, largeClock
+                        ? GlyphBatteryStyles.STYLE_LINE : GlyphBatteryStyles.STYLE_ICON);
+            }
+            if (!preferences.contains(BATTERY_SIZE)) {
+                editor.putInt(BATTERY_SIZE, largeClock
+                        ? GlyphBatteryStyles.SIZE_SMALL : GlyphBatteryStyles.SIZE_LARGE);
+            }
+            if (!preferences.contains(CHARGING_LARGE_BATTERY)) {
+                // "Compact bar while charging" off meant the big icon and the small clock.
+                editor.putBoolean(CHARGING_LARGE_BATTERY,
+                        !preferences.getBoolean(COMPACT_CHARGING_BATTERY, true));
+            }
+        }
+        if (version < 5) {
+            // The large battery while charging is off by default: put it back to off once.
+            editor.putBoolean(CHARGING_LARGE_BATTERY, false);
+        }
+        if (version < 6) {
+            // The fourth battery style (Arc) is gone: anyone who had it goes back to the Line.
+            if (preferences.getInt(BATTERY_STYLE, GlyphBatteryStyles.STYLE_LINE)
+                    >= GlyphBatteryStyles.STYLE_COUNT) {
+                editor.putInt(BATTERY_STYLE, GlyphBatteryStyles.STYLE_LINE);
+            }
+        }
+        if (version < 7) {
+            // A medium size was inserted between small and large, so "large" moved from 1 to 2.
+            if (preferences.getInt(BATTERY_SIZE, GlyphBatteryStyles.SIZE_SMALL) == 1) {
+                editor.putInt(BATTERY_SIZE, GlyphBatteryStyles.SIZE_LARGE);
+            }
+        }
+        if (version < 8) {
+            // The mirror of the in-app preview to the back of the phone is gone for good:
+            // drop the key it left behind.
+            editor.remove("live_device_preview");
+        }
         editor.putInt(SETTINGS_VERSION, CURRENT_VERSION).apply();
     }
 
@@ -128,8 +174,12 @@ final class GlyphSettings {
         notification = clampComponent(p.getInt(NOTIFICATION_BRIGHTNESS, DEFAULT_BRIGHTNESS));
         flash = clampComponent(p.getInt(NOTIFICATION_FLASH_BRIGHTNESS, DEFAULT_BRIGHTNESS));
 
-        largeClock = p.getBoolean(LARGE_CLOCK, true);
-        compactCharging = p.getBoolean(COMPACT_CHARGING_BATTERY, true);
+        int savedStyle = p.getInt(BATTERY_STYLE, GlyphBatteryStyles.STYLE_LINE);
+        batteryStyle = savedStyle >= 0 && savedStyle < GlyphBatteryStyles.STYLE_COUNT
+                ? savedStyle : GlyphBatteryStyles.STYLE_LINE;
+        batterySize = clamp(p.getInt(BATTERY_SIZE, GlyphBatteryStyles.SIZE_SMALL),
+                GlyphBatteryStyles.SIZE_SMALL, GlyphBatteryStyles.SIZE_LARGE);
+        chargingLargeBattery = p.getBoolean(CHARGING_LARGE_BATTERY, false);
         font = clamp(p.getInt(CLOCK_FONT, DEFAULT_CLOCK_FONT), 0, 2);
         clockTimeFormat = clamp(p.getInt(CLOCK_TIME_FORMAT, TIME_FORMAT_SYSTEM), 0, 2);
         blinkColon = p.getBoolean(CLOCK_BLINK_COLON, false);
@@ -146,8 +196,7 @@ final class GlyphSettings {
         clockGuard = p.getBoolean(NOTIFICATION_CLOCK_GUARD, true);
         respectDnd = p.getBoolean(NOTIFICATION_RESPECT_DND, false);
 
-        longPressAction = clamp(p.getInt(LONG_PRESS_ACTION, LONG_PRESS_STATUS), 0, 3);
-        liveDevicePreview = p.getBoolean(LIVE_DEVICE_PREVIEW, false);
+        longPressBattery = p.getBoolean(LONG_PRESS_BATTERY, true);
     }
 
     int brightness(int componentValue) {

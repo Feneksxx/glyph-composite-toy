@@ -4,9 +4,11 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
@@ -18,6 +20,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.media.AudioManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
@@ -42,10 +45,6 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import com.nothing.ketchum.Glyph;
-import com.nothing.ketchum.GlyphException;
-import com.nothing.ketchum.GlyphMatrixManager;
-
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -58,11 +57,11 @@ import java.util.Set;
 
 /**
  * Companion settings screen for Glyph Composite with live interactive previews,
- * brightness profiles, virtualized app filter picker, and optional on-device matrix mirroring.
+ * brightness profiles, virtualized app filter picker, and a test button that plays the
+ * notification animation on the real matrix.
  */
 public class MainActivity extends Activity {
     private static final long SCENE_HOLD_MS = 4000L;
-    private static final int SDK_INTENSITY_SCALE = 16;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable restoreDefaultScene = this::restoreDefaultScene;
@@ -73,7 +72,6 @@ public class MainActivity extends Activity {
     private Button notificationAccessButton;
     private AlertDialog notificationDialog;
     private volatile boolean activityDestroyed;
-    private volatile boolean activityResumed;
     private volatile Thread notificationAppsLoader;
     private List<AppEntry> notificationApplicationsCache;
 
@@ -86,11 +84,17 @@ public class MainActivity extends Activity {
     private LinearLayout overlayOptionsContainer;
     private TextView overlayOptionsHint;
 
-    // Optional live mirroring to the physical back matrix via setAppMatrixFrame
-    private GlyphMatrixManager appMatrixManager;
-    private boolean appMatrixReady;
-    private boolean appMatrixInitInProgress;
-    private final int[] appMatrixScaled = new int[Phone3LedLayout.PIXEL_COUNT];
+    private boolean volumeReceiverRegistered;
+    private final BroadcastReceiver volumeReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (livePreview == null) return;
+            AudioManager audio = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (audio == null) return;
+            int max = Math.max(1, audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+            livePreview.setLiveVolume(audio.getStreamVolume(AudioManager.STREAM_MUSIC), max);
+            showScene(GlyphPreviewRenderer.Scene.VOLUME, getString(R.string.preview_volume_buttons));
+        }
+    };
     private SharedPreferences preferences;
 
     private static final class SliderBinding {
@@ -167,32 +171,15 @@ public class MainActivity extends Activity {
         root.addView(new Space(this), new LinearLayout.LayoutParams(1, dp(18)));
 
         addBrightnessProfilesCard(root);
-        addBrightnessControl(root, getString(R.string.brightness_master),
-                GlyphSettings.MASTER_BRIGHTNESS, GlyphSettings.MIN_MASTER_BRIGHTNESS,
-                GlyphSettings.DEFAULT_MASTER_BRIGHTNESS, GlyphPreviewRenderer.Scene.ALL);
-        addBrightnessControl(root, getString(R.string.brightness_clock),
-                GlyphSettings.CLOCK_BRIGHTNESS, 0,
-                GlyphSettings.DEFAULT_BRIGHTNESS, GlyphPreviewRenderer.Scene.ALL);
-        addBrightnessControl(root, getString(R.string.brightness_music),
-                GlyphSettings.MUSIC_BRIGHTNESS, 0,
-                GlyphSettings.DEFAULT_BRIGHTNESS, GlyphPreviewRenderer.Scene.ALL);
-        addBrightnessControl(root, getString(R.string.brightness_volume),
-                GlyphSettings.VOLUME_BRIGHTNESS, 0,
-                GlyphSettings.DEFAULT_BRIGHTNESS, GlyphPreviewRenderer.Scene.VOLUME);
-        addBrightnessControl(root, getString(R.string.brightness_battery),
-                GlyphSettings.BATTERY_BRIGHTNESS, 0,
-                GlyphSettings.DEFAULT_BRIGHTNESS, GlyphPreviewRenderer.Scene.ALL);
-        addBrightnessControl(root, getString(R.string.brightness_notifications),
-                GlyphSettings.NOTIFICATION_BRIGHTNESS, 0,
-                GlyphSettings.DEFAULT_BRIGHTNESS, GlyphPreviewRenderer.Scene.ALL);
-        addBrightnessControl(root, getString(R.string.brightness_flash),
-                GlyphSettings.NOTIFICATION_FLASH_BRIGHTNESS, 0,
-                GlyphSettings.DEFAULT_BRIGHTNESS, GlyphPreviewRenderer.Scene.NOTIFICATION);
+        addMasterBrightnessCard(root);
 
+        // Every brightness slider lives in the card of the thing it controls.
         addClockCard(root);
+        addBatteryCard(root);
         addVisualizerControls(root);
+        addVolumeCard(root);
         addNotificationAnimationControl(root);
-        addButtonAndMirrorCard(root);
+        addLongPressCard(root);
 
         LinearLayout.LayoutParams firstButtonParams = new LinearLayout.LayoutParams(-1, dp(52));
         firstButtonParams.topMargin = dp(12);
@@ -245,23 +232,24 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        activityResumed = true;
         updateNotificationAccessButton();
         currentSettings.load(preferences);
-        if (currentSettings.liveDevicePreview) {
-            startDeviceMatrixPreview();
+        if (!volumeReceiverRegistered) {
+            registerReceiver(volumeReceiver, new IntentFilter("android.media.VOLUME_CHANGED_ACTION"));
+            volumeReceiverRegistered = true;
         }
     }
 
     @Override protected void onPause() {
-        activityResumed = false;
-        stopDeviceMatrixPreview();
+        if (volumeReceiverRegistered) {
+            unregisterReceiver(volumeReceiver);
+            volumeReceiverRegistered = false;
+        }
         super.onPause();
     }
 
     @Override protected void onDestroy() {
         activityDestroyed = true;
-        stopDeviceMatrixPreview();
         handler.removeCallbacksAndMessages(null);
         Thread loader = notificationAppsLoader;
         if (loader != null) loader.interrupt();
@@ -279,7 +267,6 @@ public class MainActivity extends Activity {
         bar.setBackgroundColor(Color.BLACK);
 
         livePreview = new GlyphMatrixView(this);
-        livePreview.setFrameListener(this::mirrorFrameToDevice);
         bar.addView(livePreview, new LinearLayout.LayoutParams(dp(124), dp(124)));
 
         LinearLayout texts = new LinearLayout(this);
@@ -306,9 +293,40 @@ public class MainActivity extends Activity {
     private void showScene(GlyphPreviewRenderer.Scene scene, CharSequence caption) {
         if (livePreview == null) return;
         livePreview.setScene(scene);
+        livePreview.replay();
         previewCaption.setText(caption);
         handler.removeCallbacks(restoreDefaultScene);
-        handler.postDelayed(restoreDefaultScene, SCENE_HOLD_MS);
+        handler.postDelayed(restoreDefaultScene, holdFor(scene));
+    }
+
+    /**
+     * How long a scene stays in the preview. A notification needs its whole loop (the flash and
+     * the return into the dot), otherwise the ending is cut off half way and the dot just pops in.
+     */
+    private long holdFor(GlyphPreviewRenderer.Scene scene) {
+        if (scene == GlyphPreviewRenderer.Scene.NOTIFICATION) {
+            return Math.max(SCENE_HOLD_MS, GlyphPreviewRenderer.notificationCycleMs(
+                    preferences.getInt(GlyphSettings.NOTIFICATION_STYLE, 0)));
+        }
+        return SCENE_HOLD_MS;
+    }
+
+    /**
+     * Plays the chosen notification animation on the real matrix too, the same way the test
+     * button does. It shows only when Glyph Composite is the toy selected with the Glyph Button:
+     * Nothing's SDK gives a toy priority over anything an app draws, so there is no other way to
+     * get a picture onto the back. When the toy is not running, the caption says so.
+     */
+    private void playNotificationOnDevice(long flashWindowMs) {
+        GlyphNotificationListener.showTestNotification(
+                preferences.getInt(GlyphSettings.NOTIFICATION_STYLE, 0), flashWindowMs);
+        Intent render = new Intent(CompositeGlyphToyService.ACTION_RENDER_TEST_NOTIFICATION);
+        render.setPackage(getPackageName());
+        sendBroadcast(render);
+        if (!CompositeGlyphToyService.isActive() && previewCaption != null) {
+            previewCaption.setText(previewCaption.getText() + "\n"
+                    + getString(R.string.preview_device_hint));
+        }
     }
 
     private CharSequence notificationCaption(int style) {
@@ -438,8 +456,11 @@ public class MainActivity extends Activity {
                 preferences.getBoolean(GlyphSettings.NOTIFICATION_RESPECT_DND, false));
         dndSwitch.setOnCheckedChangeListener((btn, checked) -> {
             preferences.edit().putBoolean(GlyphSettings.NOTIFICATION_RESPECT_DND, checked).apply();
-            showScene(GlyphPreviewRenderer.Scene.NOTIFICATION, getString(checked
-                    ? R.string.preview_dnd_on : R.string.preview_dnd_off));
+            // On: during Do Not Disturb there is no flash at all, only the quiet dot stays, so
+            // the preview shows exactly that. Off: the notification flashes as usual.
+            showScene(checked ? GlyphPreviewRenderer.Scene.NOTIFICATION_QUIET
+                            : GlyphPreviewRenderer.Scene.NOTIFICATION,
+                    getString(checked ? R.string.preview_dnd_on : R.string.preview_dnd_off));
         });
         LinearLayout.LayoutParams dndParams = new LinearLayout.LayoutParams(-1, -2);
         dndParams.topMargin = dp(10);
@@ -778,28 +799,6 @@ public class MainActivity extends Activity {
                     showScene(GlyphPreviewRenderer.Scene.ALL, getString(R.string.preview_font));
                 });
 
-        Switch largeClock = styledSwitch(getString(R.string.large_clock),
-                preferences.getBoolean(GlyphSettings.LARGE_CLOCK, true));
-        largeClock.setOnCheckedChangeListener((button, checked) -> {
-            preferences.edit().putBoolean(GlyphSettings.LARGE_CLOCK, checked).apply();
-            showScene(GlyphPreviewRenderer.Scene.ALL, getString(checked
-                    ? R.string.preview_large_on : R.string.preview_large_off));
-        });
-        LinearLayout.LayoutParams switchParams = new LinearLayout.LayoutParams(-1, -2);
-        switchParams.topMargin = dp(10);
-        box.addView(largeClock, switchParams);
-
-        Switch compactBattery = styledSwitch(getString(R.string.compact_charging_battery),
-                preferences.getBoolean(GlyphSettings.COMPACT_CHARGING_BATTERY, true));
-        compactBattery.setOnCheckedChangeListener((button, checked) -> {
-            preferences.edit().putBoolean(GlyphSettings.COMPACT_CHARGING_BATTERY, checked).apply();
-            showScene(GlyphPreviewRenderer.Scene.CHARGING, getString(checked
-                    ? R.string.preview_charging_compact : R.string.preview_charging_full));
-        });
-        LinearLayout.LayoutParams compactParams = new LinearLayout.LayoutParams(-1, -2);
-        compactParams.topMargin = dp(8);
-        box.addView(compactBattery, compactParams);
-
         Switch blinkColon = styledSwitch(getString(R.string.clock_blink_colon),
                 preferences.getBoolean(GlyphSettings.CLOCK_BLINK_COLON, false));
         blinkColon.setOnCheckedChangeListener((button, checked) -> {
@@ -808,9 +807,78 @@ public class MainActivity extends Activity {
                     ? R.string.preview_blink_colon_on : R.string.preview_blink_colon_off));
         });
         LinearLayout.LayoutParams blinkParams = new LinearLayout.LayoutParams(-1, -2);
-        blinkParams.topMargin = dp(8);
+        blinkParams.topMargin = dp(10);
         box.addView(blinkColon, blinkParams);
 
+        addBrightnessSlider(box, getString(R.string.brightness_clock),
+                GlyphSettings.CLOCK_BRIGHTNESS, 0, GlyphSettings.DEFAULT_BRIGHTNESS,
+                GlyphPreviewRenderer.Scene.ALL, 16);
+
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(8);
+        root.addView(box, params);
+    }
+
+    // ----------------------------------------------------------------- battery
+
+    private void addBatteryCard(LinearLayout root) {
+        LinearLayout box = card();
+        box.addView(sectionTitle(getString(R.string.battery_style)));
+        String[] styles = {
+                getString(R.string.battery_style_line),
+                getString(R.string.battery_style_icon),
+                getString(R.string.battery_style_segments)
+        };
+        // The sizes on offer depend on the style, so that section is rebuilt when the style changes.
+        final LinearLayout sizeBox = new LinearLayout(this);
+        sizeBox.setOrientation(LinearLayout.VERTICAL);
+
+        // Every tile shows the clock together with the battery, in the size chosen below.
+        addOptionTiles(box, GlyphSettings.BATTERY_STYLE, GlyphBatteryStyles.STYLE_LINE, styles, 3,
+                (tile, i) -> {
+                    tile.setScene(GlyphPreviewRenderer.Scene.BATTERY);
+                    tile.setCrop(3, 7, 19, 14, dp(10));
+                    tile.setBatteryOverrides(i, -1);
+                }, GlyphPreviewRenderer.Scene.ALL, i -> getString(R.string.preview_battery_style),
+                null, style -> buildBatterySizeTiles(sizeBox, style));
+
+        box.addView(sizeBox);
+        buildBatterySizeTiles(sizeBox, Math.max(0, Math.min(GlyphBatteryStyles.STYLE_COUNT - 1,
+                preferences.getInt(GlyphSettings.BATTERY_STYLE, GlyphBatteryStyles.STYLE_LINE))));
+
+        Switch chargingLarge = styledSwitch(getString(R.string.battery_charging_large),
+                preferences.getBoolean(GlyphSettings.CHARGING_LARGE_BATTERY, false));
+        chargingLarge.setOnCheckedChangeListener((button, checked) -> {
+            preferences.edit().putBoolean(GlyphSettings.CHARGING_LARGE_BATTERY, checked).apply();
+            showScene(GlyphPreviewRenderer.Scene.CHARGING, getString(checked
+                    ? R.string.preview_charging_large : R.string.preview_charging_same));
+        });
+        LinearLayout.LayoutParams chargingParams = new LinearLayout.LayoutParams(-1, -2);
+        chargingParams.topMargin = dp(12);
+        box.addView(chargingLarge, chargingParams);
+
+        Button showCharging = actionButton(getString(R.string.battery_show_charging), false);
+        showCharging.setOnClickListener(v -> showScene(GlyphPreviewRenderer.Scene.CHARGING,
+                getString(preferences.getBoolean(GlyphSettings.CHARGING_LARGE_BATTERY, false)
+                        ? R.string.preview_charging_large : R.string.preview_charging_same)));
+        LinearLayout.LayoutParams showParams = new LinearLayout.LayoutParams(-1, dp(44));
+        showParams.topMargin = dp(10);
+        box.addView(showCharging, showParams);
+
+        addBrightnessSlider(box, getString(R.string.brightness_battery),
+                GlyphSettings.BATTERY_BRIGHTNESS, 0, GlyphSettings.DEFAULT_BRIGHTNESS,
+                GlyphPreviewRenderer.Scene.ALL, 16);
+
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(8);
+        root.addView(box, params);
+    }
+
+    private void addVolumeCard(LinearLayout root) {
+        LinearLayout box = card();
+        addBrightnessSlider(box, getString(R.string.brightness_volume),
+                GlyphSettings.VOLUME_BRIGHTNESS, 0, GlyphSettings.DEFAULT_BRIGHTNESS,
+                GlyphPreviewRenderer.Scene.VOLUME, 0);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.topMargin = dp(8);
         root.addView(box, params);
@@ -864,6 +932,9 @@ public class MainActivity extends Activity {
         addPreferenceSlider(box, getString(R.string.visualizer_speed),
                 GlyphSettings.VISUALIZER_SPEED, 50, 200, 100,
                 GlyphPreviewRenderer.Scene.ALL, getString(R.string.preview_visualizer));
+        addBrightnessSlider(box, getString(R.string.brightness_music),
+                GlyphSettings.MUSIC_BRIGHTNESS, 0, GlyphSettings.DEFAULT_BRIGHTNESS,
+                GlyphPreviewRenderer.Scene.ALL, 16);
 
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.topMargin = dp(8);
@@ -906,9 +977,9 @@ public class MainActivity extends Activity {
                 tile.setCrop(8, 0, 9, 9, dp(10));
             }
             tile.setOverrides(-1, -1, i);
-        }, GlyphPreviewRenderer.Scene.NOTIFICATION, chosen -> {
+        }, GlyphPreviewRenderer.Scene.NOTIFICATION, this::notificationCaption, null, chosen -> {
             updateOverlayOptionsVisibility(chosen);
-            return notificationCaption(chosen);
+            playNotificationOnDevice(GlyphNotificationState.PREVIEW_FLASH_WINDOW_MS);
         });
 
         TextView smoothingTitle = sectionTitle(getString(R.string.notification_smoothing));
@@ -923,7 +994,9 @@ public class MainActivity extends Activity {
                     tile.setScene(GlyphPreviewRenderer.Scene.NOTIFICATION_WITH_CLOCK);
                     tile.setSmoothingOverride(i);
                 }, GlyphPreviewRenderer.Scene.NOTIFICATION, i -> getString(i == 1
-                        ? R.string.preview_smoothing_crisp : R.string.preview_smoothing_soft));
+                        ? R.string.preview_smoothing_crisp : R.string.preview_smoothing_soft),
+                null, chosen -> playNotificationOnDevice(
+                        GlyphNotificationState.PREVIEW_FLASH_WINDOW_MS));
 
         Switch invert = styledSwitch(getString(R.string.notification_invert),
                 preferences.getBoolean(GlyphSettings.NOTIFICATION_INVERT, true));
@@ -931,6 +1004,7 @@ public class MainActivity extends Activity {
             preferences.edit().putBoolean(GlyphSettings.NOTIFICATION_INVERT, checked).apply();
             showScene(GlyphPreviewRenderer.Scene.NOTIFICATION, getString(checked
                     ? R.string.preview_invert_on : R.string.preview_invert_off));
+            playNotificationOnDevice(GlyphNotificationState.PREVIEW_FLASH_WINDOW_MS);
         });
         LinearLayout.LayoutParams invertParams = new LinearLayout.LayoutParams(-1, -2);
         invertParams.topMargin = dp(10);
@@ -942,6 +1016,7 @@ public class MainActivity extends Activity {
             preferences.edit().putBoolean(GlyphSettings.NOTIFICATION_CLOCK_GUARD, checked).apply();
             showScene(GlyphPreviewRenderer.Scene.NOTIFICATION, getString(checked
                     ? R.string.preview_guard_on : R.string.preview_guard_off));
+            playNotificationOnDevice(GlyphNotificationState.PREVIEW_FLASH_WINDOW_MS);
         });
         LinearLayout.LayoutParams guardParams = new LinearLayout.LayoutParams(-1, -2);
         guardParams.topMargin = dp(8);
@@ -951,16 +1026,20 @@ public class MainActivity extends Activity {
         box.addView(overlayOptionsHint);
         updateOverlayOptionsVisibility(preferences.getInt(GlyphSettings.NOTIFICATION_STYLE, 0));
 
+        addBrightnessSlider(box, getString(R.string.brightness_flash),
+                GlyphSettings.NOTIFICATION_FLASH_BRIGHTNESS, 0, GlyphSettings.DEFAULT_BRIGHTNESS,
+                GlyphPreviewRenderer.Scene.NOTIFICATION, 16);
+        addBrightnessSlider(box, getString(R.string.brightness_notifications),
+                GlyphSettings.NOTIFICATION_BRIGHTNESS, 0, GlyphSettings.DEFAULT_BRIGHTNESS,
+                GlyphPreviewRenderer.Scene.ALL, 12);
+
         Button test = actionButton(getString(R.string.notification_test), true);
         LinearLayout.LayoutParams testParams = new LinearLayout.LayoutParams(-1, dp(44));
         testParams.topMargin = dp(12);
         test.setOnClickListener(v -> {
             showScene(GlyphPreviewRenderer.Scene.NOTIFICATION, notificationCaption(
                     preferences.getInt(GlyphSettings.NOTIFICATION_STYLE, 0)));
-            GlyphNotificationListener.showTestNotification();
-            Intent render = new Intent(CompositeGlyphToyService.ACTION_RENDER_TEST_NOTIFICATION);
-            render.setPackage(getPackageName());
-            sendBroadcast(render);
+            playNotificationOnDevice(GlyphNotificationState.FLASH_WINDOW_MS);
         });
         box.addView(test, testParams);
 
@@ -979,126 +1058,36 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ------------------------------------------- long press & device mirror
+    // -------------------------------------------------------------- long press
 
-    private void addButtonAndMirrorCard(LinearLayout root) {
+    private void addLongPressCard(LinearLayout root) {
         LinearLayout box = card();
         box.addView(sectionTitle(getString(R.string.long_press_title)));
 
-        String[] actions = {
-                getString(R.string.long_press_status),
-                getString(R.string.long_press_dismiss),
-                getString(R.string.long_press_visualizer),
-                getString(R.string.long_press_profile)
-        };
-        int savedAction = Math.max(0, Math.min(actions.length - 1,
-                preferences.getInt(GlyphSettings.LONG_PRESS_ACTION,
-                        GlyphSettings.LONG_PRESS_STATUS)));
+        // One action only: the battery percent in the big clock font for 4 seconds.
+        Button status = pillButton(getString(R.string.long_press_status));
+        stylePill(status, true);
+        status.setOnClickListener(v -> showScene(GlyphPreviewRenderer.Scene.STATUS_OVERLAY,
+                getString(R.string.preview_status_overlay)));
+        LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(-1, dp(40));
+        statusParams.topMargin = dp(10);
+        box.addView(status, statusParams);
 
-        Button[] actionButtons = new Button[actions.length];
-        for (int i = 0; i < actions.length; i++) {
-            final int chosen = i;
-            Button btn = pillButton(actions[i]);
-            stylePill(btn, i == savedAction);
-            btn.setOnClickListener(v -> {
-                preferences.edit().putInt(GlyphSettings.LONG_PRESS_ACTION, chosen).apply();
-                for (int j = 0; j < actionButtons.length; j++) {
-                    stylePill(actionButtons[j], j == chosen);
-                }
-                if (chosen == GlyphSettings.LONG_PRESS_STATUS) {
-                    showScene(GlyphPreviewRenderer.Scene.STATUS_OVERLAY,
-                            getString(R.string.preview_status_overlay));
-                } else {
-                    showScene(GlyphPreviewRenderer.Scene.ALL, actions[chosen]);
-                }
-            });
-            LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-1, dp(40));
-            bp.topMargin = dp(i == 0 ? 10 : 6);
-            box.addView(btn, bp);
-            actionButtons[i] = btn;
-        }
-
-        Switch mirror = styledSwitch(getString(R.string.live_device_preview),
-                preferences.getBoolean(GlyphSettings.LIVE_DEVICE_PREVIEW, false));
-        mirror.setOnCheckedChangeListener((button, checked) -> {
-            preferences.edit().putBoolean(GlyphSettings.LIVE_DEVICE_PREVIEW, checked).apply();
-            if (checked && activityResumed) {
-                startDeviceMatrixPreview();
-            } else {
-                stopDeviceMatrixPreview();
-            }
-            showScene(GlyphPreviewRenderer.Scene.ALL, getString(checked
-                    ? R.string.preview_live_device_on : R.string.preview_live_device_off));
+        // The other control: switch the long press on or off (on by default).
+        Switch enabled = styledSwitch(getString(R.string.long_press_enabled),
+                preferences.getBoolean(GlyphSettings.LONG_PRESS_BATTERY, true));
+        enabled.setOnCheckedChangeListener((button, checked) -> {
+            preferences.edit().putBoolean(GlyphSettings.LONG_PRESS_BATTERY, checked).apply();
+            showScene(GlyphPreviewRenderer.Scene.STATUS_OVERLAY, getString(checked
+                    ? R.string.preview_long_press_on : R.string.preview_long_press_off));
         });
-        LinearLayout.LayoutParams mirrorParams = new LinearLayout.LayoutParams(-1, -2);
-        mirrorParams.topMargin = dp(12);
-        box.addView(mirror, mirrorParams);
+        LinearLayout.LayoutParams enabledParams = new LinearLayout.LayoutParams(-1, -2);
+        enabledParams.topMargin = dp(12);
+        box.addView(enabled, enabledParams);
 
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.topMargin = dp(8);
         root.addView(box, params);
-    }
-
-    private void startDeviceMatrixPreview() {
-        if (appMatrixReady || appMatrixInitInProgress || activityDestroyed) return;
-        appMatrixInitInProgress = true;
-        final GlyphMatrixManager manager = GlyphMatrixManager.getInstance(getApplicationContext());
-        appMatrixManager = manager;
-        manager.init(new GlyphMatrixManager.Callback() {
-            @Override public void onServiceConnected(ComponentName name) {
-                handler.post(() -> {
-                    if (activityDestroyed || !activityResumed || appMatrixManager != manager) return;
-                    try {
-                        manager.register(Glyph.DEVICE_23112);
-                        appMatrixReady = true;
-                        appMatrixInitInProgress = false;
-                        if (livePreview != null) livePreview.invalidate();
-                    } catch (RuntimeException ignored) {
-                        appMatrixReady = false;
-                        appMatrixInitInProgress = false;
-                    }
-                });
-            }
-
-            @Override public void onServiceDisconnected(ComponentName name) {
-                handler.post(() -> {
-                    appMatrixReady = false;
-                    appMatrixInitInProgress = false;
-                });
-            }
-        });
-    }
-
-    private void stopDeviceMatrixPreview() {
-        appMatrixInitInProgress = false;
-        appMatrixReady = false;
-        GlyphMatrixManager manager = appMatrixManager;
-        appMatrixManager = null;
-        if (manager != null) {
-            try {
-                manager.closeAppMatrix();
-            } catch (GlyphException | RuntimeException | NoSuchMethodError ignored) {
-                // Older system versions may not support closeAppMatrix.
-            }
-            try {
-                manager.unInit();
-            } catch (RuntimeException ignored) { }
-        }
-    }
-
-    private void mirrorFrameToDevice(int[] rawPixels) {
-        if (!appMatrixReady || !activityResumed || appMatrixManager == null
-                || !preferences.getBoolean(GlyphSettings.LIVE_DEVICE_PREVIEW, false)) {
-            return;
-        }
-        for (int i = 0; i < rawPixels.length; i++) {
-            appMatrixScaled[i] = rawPixels[i] * SDK_INTENSITY_SCALE;
-        }
-        try {
-            appMatrixManager.setAppMatrixFrame(appMatrixScaled);
-        } catch (GlyphException | RuntimeException | NoSuchMethodError ignored) {
-            // Silently ignore if firmware lacks app-matrix support.
-        }
     }
 
     // -------------------------------------------------------- system actions
@@ -1142,16 +1131,64 @@ public class MainActivity extends Activity {
 
     // ----------------------------------------------------------- ui builders
 
+    /** The battery size tiles for one style: the icon has two sizes, the others three. */
+    private void buildBatterySizeTiles(LinearLayout sizeBox, int style) {
+        sizeBox.removeAllViews();
+        TextView sizeTitle = sectionTitle(getString(R.string.battery_size));
+        sizeTitle.setPadding(0, dp(14), 0, 0);
+        sizeBox.addView(sizeTitle);
+        final int[] options = GlyphBatteryStyles.sizeOptions(style);
+        String[] labels = new String[options.length];
+        for (int i = 0; i < options.length; i++) {
+            labels[i] = getString(options[i] == GlyphBatteryStyles.SIZE_LARGE
+                    ? R.string.battery_size_large
+                    : options[i] == GlyphBatteryStyles.SIZE_MEDIUM
+                    ? R.string.battery_size_medium : R.string.battery_size_small);
+        }
+        addOptionTiles(sizeBox, GlyphSettings.BATTERY_SIZE, GlyphBatteryStyles.SIZE_SMALL, labels,
+                options.length, (tile, size) -> {
+                    tile.setScene(GlyphPreviewRenderer.Scene.BATTERY);
+                    tile.setCrop(3, 7, 19, 14, dp(10));
+                    tile.setBatteryOverrides(-1, size);
+                }, GlyphPreviewRenderer.Scene.ALL, size -> getString(
+                        size == GlyphBatteryStyles.SIZE_LARGE ? R.string.preview_battery_large
+                        : size == GlyphBatteryStyles.SIZE_MEDIUM ? R.string.preview_battery_medium
+                        : R.string.preview_battery_small),
+                options, null);
+    }
+
     private interface TileConfigurer { void configure(GlyphMatrixView tile, int optionIndex); }
     private interface CaptionProvider { CharSequence caption(int optionIndex); }
     private interface PillSelectionListener { void onSelected(int index); }
+    private interface ChoiceListener { void onChosen(int value); }
 
     private void addOptionTiles(LinearLayout box, String key, int defaultValue,
             String[] labels, int columns, TileConfigurer configurer,
             GlyphPreviewRenderer.Scene scene, CaptionProvider captions) {
+        addOptionTiles(box, key, defaultValue, labels, columns, configurer, scene, captions,
+                null, null);
+    }
+
+    /**
+     * @param values   the saved value of each tile, or null when tile i saves the value i. The
+     *                 configurer and the captions also get this value. A saved value that no tile
+     *                 has selects the first tile.
+     * @param chosen   called with the saved value after a tile was tapped, or null
+     */
+    private void addOptionTiles(LinearLayout box, String key, int defaultValue,
+            String[] labels, int columns, TileConfigurer configurer,
+            GlyphPreviewRenderer.Scene scene, CaptionProvider captions, int[] values,
+            ChoiceListener chosenListener) {
         final int count = labels.length;
         final LinearLayout[] tiles = new LinearLayout[count];
-        final int selected = Math.max(0, Math.min(count - 1, preferences.getInt(key, defaultValue)));
+        final int stored = preferences.getInt(key, defaultValue);
+        int found = values == null ? Math.max(0, Math.min(count - 1, stored)) : 0;
+        if (values != null) {
+            for (int i = 0; i < count; i++) {
+                if (values[i] == stored) found = i;
+            }
+        }
+        final int selected = found;
 
         LinearLayout grid = new LinearLayout(this);
         grid.setOrientation(LinearLayout.VERTICAL);
@@ -1175,7 +1212,7 @@ public class MainActivity extends Activity {
                 tile.setPadding(dp(6), dp(6), dp(6), dp(6));
                 tile.setContentDescription(labels[index]);
                 GlyphMatrixView picture = new GlyphMatrixView(this);
-                configurer.configure(picture, index);
+                configurer.configure(picture, values == null ? index : values[index]);
                 tile.addView(picture, new LinearLayout.LayoutParams(-1, -2));
                 TextView label = text(labels[index], 9, Color.rgb(175, 175, 175));
                 label.setGravity(Gravity.CENTER);
@@ -1185,9 +1222,11 @@ public class MainActivity extends Activity {
 
                 final int chosen = index;
                 tile.setOnClickListener(v -> {
-                    preferences.edit().putInt(key, chosen).apply();
+                    int value = values == null ? chosen : values[chosen];
+                    preferences.edit().putInt(key, value).apply();
                     for (int i = 0; i < count; i++) styleTile(tiles[i], i == chosen);
-                    showScene(scene, captions.caption(chosen));
+                    showScene(scene, captions.caption(value));
+                    if (chosenListener != null) chosenListener.onChosen(value);
                 });
                 tiles[index] = tile;
                 styleTile(tile, index == selected);
@@ -1284,9 +1323,24 @@ public class MainActivity extends Activity {
         root.addView(bar);
     }
 
-    private void addBrightnessControl(LinearLayout root, String label, String key,
-            int minBrightness, int defaultBrightness, GlyphPreviewRenderer.Scene scene) {
-        LinearLayout brightnessCard = card();
+    /** The overall brightness, in a card of its own at the top: it belongs to everything. */
+    private void addMasterBrightnessCard(LinearLayout root) {
+        LinearLayout box = card();
+        addBrightnessSlider(box, getString(R.string.brightness_master),
+                GlyphSettings.MASTER_BRIGHTNESS, GlyphSettings.MIN_MASTER_BRIGHTNESS,
+                GlyphSettings.DEFAULT_MASTER_BRIGHTNESS, GlyphPreviewRenderer.Scene.ALL, 0);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(8);
+        root.addView(box, params);
+    }
+
+    /**
+     * A brightness slider inside the card of the thing it controls. It is registered by its
+     * preference key, so the brightness profiles still move it.
+     */
+    private void addBrightnessSlider(LinearLayout container, String label, String key,
+            int minBrightness, int defaultBrightness, GlyphPreviewRenderer.Scene scene,
+            int topMarginDp) {
         TextView brightnessTitle = sectionTitle(label);
         TextView brightnessValue = text("", 18, Color.WHITE);
         brightnessValue.setTypeface(Typeface.create("monospace", Typeface.BOLD));
@@ -1295,7 +1349,9 @@ public class MainActivity extends Activity {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.addView(brightnessTitle, new LinearLayout.LayoutParams(0, -2, 1));
         row.addView(brightnessValue, new LinearLayout.LayoutParams(-2, -2));
-        brightnessCard.addView(row);
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
+        rowParams.topMargin = dp(topMarginDp);
+        container.addView(row, rowParams);
 
         SeekBar slider = new SeekBar(this);
         slider.setMax(GlyphSettings.MAX_BRIGHTNESS - minBrightness);
@@ -1317,10 +1373,7 @@ public class MainActivity extends Activity {
         });
 
         brightnessSliders.put(key, new SliderBinding(slider, brightnessValue, minBrightness));
-        brightnessCard.addView(slider, new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-        params.topMargin = dp(8);
-        root.addView(brightnessCard, params);
+        container.addView(slider, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private LinearLayout card() {

@@ -11,9 +11,15 @@ import java.util.concurrent.ConcurrentHashMap;
 final class GlyphNotificationState {
     static final long FLASH_WINDOW_MS = 10_000L;
     static final long ENTER_FADE_MS = 280L;
-    static final long TRANSITION_MS = 900L;
-    static final long EXIT_FADE_MS = 700L;
+    /** The small styles shrink into the dot; long enough to follow the motion. */
+    static final long TRANSITION_MS = 1600L;
+    static final long EXIT_FADE_MS = 900L;
     static final long DOT_EXIT_FADE_MS = 350L;
+    /** A test notification leaves its dot for a few seconds so you can see where it lands. */
+    static final long TEST_DOT_HOLD_MS = 3_000L;
+    static final long TEST_DOT_EXIT_MS = 700L;
+    /** Picking a style in the app plays it on the matrix with a shorter flash than the real 10 s. */
+    static final long PREVIEW_FLASH_WINDOW_MS = 4_500L;
 
     private final Set<String> activeKeys = ConcurrentHashMap.newKeySet();
     private final Map<String, Long> postedTimes = new ConcurrentHashMap<>();
@@ -24,6 +30,14 @@ final class GlyphNotificationState {
     private volatile long testNotificationAt = 0L;
     private volatile String latestKey = null;
     private volatile boolean overlayTiming = false;
+    /** Whether the quiet dot was already lit when the latest flash began (then it hands over). */
+    private volatile boolean latestHadDot = false;
+    private volatile boolean testHadDot = false;
+    /** Length of the flash of the running test (a real notification always uses 10 s). */
+    private volatile long testFlashWindowMs = FLASH_WINDOW_MS;
+    /** How many quiet dots were lit when the latest flash began (they hand over to the shape). */
+    private volatile int latestStartCount = 0;
+    private volatile int testStartCount = 0;
 
     void setOverlayTiming(boolean overlay) {
         this.overlayTiming = overlay;
@@ -72,6 +86,8 @@ final class GlyphNotificationState {
      * already tracked key do not restart the 10-second flash.
      */
     synchronized boolean onNotificationPosted(String key, long nowMs, boolean suppressFlash) {
+        boolean dotShown = dotAlphaAt(nowMs) >= 0.5f;
+        int countBefore = activeKeys.size();
         boolean isNew = activeKeys.add(key);
         if (!isNew) {
             return false;
@@ -87,7 +103,17 @@ final class GlyphNotificationState {
             return false;
         }
         postedTimes.put(key, nowMs);
-        latestNotificationAt = nowMs;
+        long running = latestNotificationAt == 0L ? -1L : nowMs - latestNotificationAt;
+        if (running >= enterFadeMs() && running < FLASH_WINDOW_MS) {
+            // A flash is already playing at full size (several messages in a row): keep it
+            // going and give it a fresh window, instead of collapsing it into the dot and
+            // growing it again.
+            latestNotificationAt = nowMs - enterFadeMs();
+        } else {
+            latestNotificationAt = nowMs;
+            latestHadDot = dotShown;
+            latestStartCount = countBefore;
+        }
         latestKey = key;
         return true;
     }
@@ -119,6 +145,13 @@ final class GlyphNotificationState {
     }
 
     synchronized void triggerTestNotification(long nowMs) {
+        triggerTestNotification(nowMs, FLASH_WINDOW_MS);
+    }
+
+    synchronized void triggerTestNotification(long nowMs, long flashWindowMs) {
+        testHadDot = dotAlphaAt(nowMs) >= 0.5f;
+        testStartCount = activeKeys.size();
+        testFlashWindowMs = flashWindowMs;
         testNotificationAt = nowMs;
         flashExitAt = 0L;
         dotExitAt = 0L;
@@ -156,8 +189,8 @@ final class GlyphNotificationState {
     float flashAlphaAt(long nowMs) {
         if (testNotificationAt != 0L) {
             long elapsed = nowMs - testNotificationAt;
-            if (elapsed >= 0L && elapsed < FLASH_WINDOW_MS + transitionMs()) {
-                return flashAlphaForElapsed(elapsed);
+            if (elapsed >= 0L && elapsed < testTotalMs()) {
+                return flashAlphaFor(elapsed, testFlashWindowMs, enterFadeMs(), transitionMs());
             }
             testNotificationAt = 0L;
         }
@@ -177,9 +210,9 @@ final class GlyphNotificationState {
     float endingProgressAt(long nowMs) {
         if (testNotificationAt != 0L) {
             long elapsed = nowMs - testNotificationAt;
-            if (elapsed >= 0L && elapsed < FLASH_WINDOW_MS + transitionMs()) {
+            if (elapsed >= 0L && elapsed < testTotalMs()) {
                 return Math.max(0f, Math.min(1f,
-                        (elapsed - FLASH_WINDOW_MS) / (float) transitionMs()));
+                        (elapsed - testFlashWindowMs) / (float) transitionMs()));
             }
         }
         if (flashExitAt != 0L) {
@@ -187,14 +220,13 @@ final class GlyphNotificationState {
                     (nowMs - flashExitAt) / (float) exitFadeMs()));
         }
         if (latestNotificationAt == 0L) return 0f;
-        return Math.max(0f, Math.min(1f,
-                (nowMs - latestNotificationAt - FLASH_WINDOW_MS) / (float) transitionMs()));
+        return endingFor(nowMs - latestNotificationAt, FLASH_WINDOW_MS, transitionMs());
     }
 
     float dotAlphaAt(long nowMs) {
-        if (testNotificationAt != 0L
-                && flashAlphaForElapsed(nowMs - testNotificationAt) > 0f) {
-            return 0f;
+        if (testNotificationAt != 0L) {
+            long elapsed = nowMs - testNotificationAt;
+            if (elapsed >= 0L && elapsed < testTotalMs()) return testDotAlpha(elapsed);
         }
         if (activeKeys.isEmpty()) {
             if (dotExitAt == 0L) return 0f;
@@ -206,20 +238,135 @@ final class GlyphNotificationState {
             return Math.max(0f, 1f - exit);
         }
         if (latestNotificationAt == 0L) return 1f;
-        long elapsed = nowMs - latestNotificationAt;
-        if (elapsed < FLASH_WINDOW_MS) return 0f;
-        if (elapsed < FLASH_WINDOW_MS + transitionMs()) {
-            return (elapsed - FLASH_WINDOW_MS) / (float) transitionMs();
+        return dotAlphaForElapsed(nowMs - latestNotificationAt, FLASH_WINDOW_MS, enterFadeMs(),
+                transitionMs(), latestHadDot);
+    }
+
+    /**
+     * How many quiet dots to draw now (0 or 1 = the middle one only, 2 adds the left one, 3 the
+     * right one too). While a flash plays it is the number the notification found, so the dots
+     * that were already there hand over to the shape; once the shape lands it is the new number.
+     */
+    int dotCountAt(long nowMs) {
+        int now = activeKeys.size();
+        if (testNotificationAt != 0L) {
+            long elapsed = nowMs - testNotificationAt;
+            if (elapsed >= 0L && elapsed < testTotalMs()) {
+                return dotCountFor(elapsed, testFlashWindowMs, testStartCount, now);
+            }
+        }
+        if (now == 0 || latestNotificationAt == 0L) return now;
+        return dotCountFor(nowMs - latestNotificationAt, FLASH_WINDOW_MS, latestStartCount, now);
+    }
+
+    /** 0..1: how far the side dots are from the middle one (1 = on their own LEDs). */
+    float dotSpreadAt(long nowMs) {
+        if (testNotificationAt != 0L) {
+            long elapsed = nowMs - testNotificationAt;
+            if (elapsed >= 0L && elapsed < testTotalMs()) {
+                return dotSpreadFor(elapsed, testFlashWindowMs, enterFadeMs(), transitionMs());
+            }
+        }
+        if (activeKeys.isEmpty() || latestNotificationAt == 0L) return 1f;
+        return dotSpreadFor(nowMs - latestNotificationAt, FLASH_WINDOW_MS, enterFadeMs(),
+                transitionMs());
+    }
+
+    /** True while the flash or the dot is changing, i.e. while frames must keep coming. */
+    boolean isAnimatingAt(long nowMs) {
+        if (flashAlphaAt(nowMs) > 0f) return true;
+        // A test also keeps its dot lit for a few seconds and then fades it: those frames have
+        // to be drawn too, otherwise the dot would stay on until the next minute change.
+        if (testActiveAt(nowMs)) return true;
+        float dot = dotAlphaAt(nowMs);
+        return dot > 0f && dot < 1f;
+    }
+
+    private boolean testActiveAt(long nowMs) {
+        if (testNotificationAt == 0L) return false;
+        long elapsed = nowMs - testNotificationAt;
+        return elapsed >= 0L && elapsed < testTotalMs();
+    }
+
+    private long testTotalMs() {
+        return testFlashWindowMs + transitionMs() + TEST_DOT_HOLD_MS + TEST_DOT_EXIT_MS;
+    }
+
+    private float testDotAlpha(long elapsed) {
+        long land = testFlashWindowMs + transitionMs();
+        if (elapsed < land) {
+            return dotAlphaForElapsed(elapsed, testFlashWindowMs, enterFadeMs(), transitionMs(),
+                    testHadDot);
+        }
+        if (testHadDot || elapsed < land + TEST_DOT_HOLD_MS) return 1f;
+        return Math.max(0f, 1f - (elapsed - land - TEST_DOT_HOLD_MS) / (float) TEST_DOT_EXIT_MS);
+    }
+
+    private float flashAlphaForElapsed(long elapsed) {
+        return flashAlphaFor(elapsed, FLASH_WINDOW_MS, enterFadeMs(), transitionMs());
+    }
+
+    // ------------------------------------------------------------------ timeline
+    //
+    // The timeline of one flash as pure functions of the time since it started, so the real
+    // toy and the in-app preview play exactly the same thing.
+
+    /** 0..1 while the shape is born, 1 while it plays, then it counts down during the ending. */
+    static float flashAlphaFor(long elapsed, long flashWindow, long enter, long transition) {
+        if (elapsed < 0L || elapsed >= flashWindow + transition) return 0f;
+        if (elapsed < enter) return elapsed / (float) enter;
+        if (elapsed < flashWindow) return 1f;
+        return 1f - (elapsed - flashWindow) / (float) transition;
+    }
+
+    /** 0 while the flash plays, 0..1 while the shape shrinks back into the dot. */
+    static float endingFor(long elapsed, long flashWindow, long transition) {
+        if (elapsed <= flashWindow) return 0f;
+        return Math.max(0f, Math.min(1f, (elapsed - flashWindow) / (float) transition));
+    }
+
+    /**
+     * The quiet dot around one flash. Start: a dot that was already lit hands over to the
+     * animation (fades while the shape grows out of it); with no dot yet, a point appears and is
+     * taken over the same way. End: the dot stays dark until the shape has landed in it, then
+     * lights up ({@link GlyphOverlayAnimations#landingDotAlpha}).
+     */
+    static float dotAlphaForElapsed(long elapsed, long flashWindow, long enter, long transition,
+            boolean hadDot) {
+        if (elapsed < flashWindow) {
+            if (elapsed >= enter) return 0f;
+            float p = Math.max(0f, elapsed / (float) enter);
+            return hadDot ? 1f - p : 2.4f * p * (1f - p);
+        }
+        if (elapsed < flashWindow + transition) {
+            return GlyphOverlayAnimations.landingDotAlpha(endingFor(elapsed, flashWindow, transition));
         }
         return 1f;
     }
 
-    private float flashAlphaForElapsed(long elapsed) {
-        if (elapsed < 0L || elapsed >= FLASH_WINDOW_MS + transitionMs()) return 0f;
-        long enter = enterFadeMs();
-        if (elapsed < enter) return elapsed / (float) enter;
-        if (elapsed < FLASH_WINDOW_MS) return 1f;
-        return 1f - (elapsed - FLASH_WINDOW_MS) / (float) transitionMs();
+    /** Dots to draw: the old number while the flash plays, the new one when it has landed. */
+    static int dotCountFor(long elapsed, long flashWindow, int startCount, int endCount) {
+        return elapsed < flashWindow ? startCount : endCount;
+    }
+
+    /**
+     * Where the side dots are. Start: they glide into the middle dot as the shape is born. End:
+     * once the shape has landed in the middle dot, they glide out of it onto their own LEDs
+     * (10, 4) and (14, 4), arriving exactly when the ending is over. In between they are
+     * hidden (the dot is dark), so only the position at the two ends matters.
+     */
+    static float dotSpreadFor(long elapsed, long flashWindow, long enter, long transition) {
+        if (elapsed < 0L) return 1f;
+        if (elapsed < enter) {
+            float p = elapsed / (float) enter;
+            return 1f - p * p * (3f - 2f * p);
+        }
+        if (elapsed < flashWindow) return 0f;
+        if (elapsed < flashWindow + transition) {
+            return GlyphOverlayAnimations.landingSpread(
+                    endingFor(elapsed, flashWindow, transition));
+        }
+        return 1f;
     }
 
     private String newestActiveKey() {

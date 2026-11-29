@@ -1,7 +1,7 @@
 plugins { id 'com.android.application' }
 
 android { namespace 'com.feneksxx.glyphcomposite'; compileSdk 35
-    defaultConfig { applicationId 'com.feneksxx.glyphcomposite'; minSdk 34; targetSdk 35; versionCode 20; versionName '2.0' }
+    defaultConfig { applicationId 'com.feneksxx.glyphcomposite'; minSdk 34; targetSdk 35; versionCode 23; versionName '2.3' }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17

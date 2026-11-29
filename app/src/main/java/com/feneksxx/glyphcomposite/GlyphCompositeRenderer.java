@@ -20,6 +20,8 @@ final class GlyphCompositeRenderer {
         boolean showVisualizer = true;
         boolean showNotifications = true;
         boolean showStatusOverlay = false;
+        /** 0..1 fade of the long-press battery percent. */
+        float statusAlpha = 1f;
 
         int batteryLevel = 70;
         boolean batteryCharging = false;
@@ -35,7 +37,10 @@ final class GlyphCompositeRenderer {
         float notificationFlashAlpha = 0f;
         float notificationEndingProgress = 0f;
         float notificationDotAlpha = 0f;
+        /** Quiet dots to draw (see {@link GlyphNotificationState#dotCountAt}). */
         int notificationActiveCount = 0;
+        /** 0..1: how far the side dots are from the middle one, 1 = on their own LEDs. */
+        float notificationDotSpread = 1f;
 
         long nowMs = 0L;
     }
@@ -65,9 +70,10 @@ final class GlyphCompositeRenderer {
         Arrays.fill(pixels, 0);
 
         if (input.showStatusOverlay) {
-            drawStatusOverlay(input.batteryLevel, input.dateText);
+            drawStatusOverlay(input.batteryLevel, input.statusAlpha);
             if (input.showNotifications && input.notificationDotAlpha > 0f) {
-                drawQuietDots(input.notificationDotAlpha, input.notificationActiveCount);
+                drawQuietDots(input.notificationDotAlpha, input.notificationActiveCount,
+                        input.notificationDotSpread, false);
             }
             return pixels;
         }
@@ -76,20 +82,18 @@ final class GlyphCompositeRenderer {
             drawVisualizer(input.visualizerEnvelope, input.visualizerSeconds);
         }
 
-        boolean chargingIconMode = input.batteryCharging && !s.compactCharging;
-        clockLarge = !chargingIconMode && s.largeClock;
+        // The battery size decides the clock size: next to a small battery the clock stays
+        // large, next to a large battery it shrinks to make room.
+        int batterySize = input.batteryCharging && s.chargingLargeBattery
+                ? GlyphBatteryStyles.SIZE_LARGE : s.batterySize;
+        clockLarge = GlyphBatteryStyles.clockIsLarge(batterySize);
         if (input.showClock) {
             drawClock(input.clockText, clockLarge, input.colonVisible);
         }
 
         if (input.showBattery) {
-            if (input.batteryCharging && s.compactCharging) {
-                drawBatteryLevelLine(input.batteryLevel, true, input.batteryAnimSeconds);
-            } else if (input.batteryCharging || !s.largeClock) {
-                drawBatteryIcon(input.batteryLevel, input.batteryCharging, input.batteryAnimSeconds);
-            } else {
-                drawBatteryLevelLine(input.batteryLevel, false, 0.0);
-            }
+            drawBattery(GlyphBatteryStyles.layout(s.batteryStyle, batterySize),
+                    input.batteryLevel, input.batteryCharging, input.batteryAnimSeconds);
         }
 
         if (input.showVolume) {
@@ -105,50 +109,70 @@ final class GlyphCompositeRenderer {
 
     // --------------------------------------------------------- status overlay
 
-    private void drawStatusOverlay(int batteryLevel, String dateText) {
-        int batIntensity = s.brightness(s.battery > 0 ? s.battery : s.clock);
-        int clkIntensity = s.brightness(s.clock);
-        String batText = Math.max(0, Math.min(100, batteryLevel)) + "%";
-        drawCompactString(batText, 6, batIntensity);
-        if (dateText != null && !dateText.isEmpty()) {
-            drawCompactString(dateText, 13, clkIntensity);
-        }
-    }
+    /**
+     * Long press on the Glyph button: the battery percent in the big clock font (the one chosen
+     * in the settings), a 7x7 "%" sign and a thin progress line under it.
+     */
+    private void drawStatusOverlay(int batteryLevel, float alpha) {
+        float fade = Math.max(0f, Math.min(1f, alpha));
+        int level = Math.max(0, Math.min(100, batteryLevel));
+        int digitsIntensity = Math.round(s.brightness(s.clock) * fade);
+        if (digitsIntensity <= 0) return;
 
-    private void drawCompactString(String text, int startY, int intensity) {
-        if (intensity <= 0 || text == null || text.isEmpty()) return;
-        int totalWidth = measureCompactWidth(text);
-        int x = Math.max(2, (SIZE - totalWidth) / 2);
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (c == '.') {
-                drawPixel(x, startY + 4, intensity);
-                x += 2;
-            } else if (c == '%') {
-                draw3x5Rows(GlyphFontTables.GLYPH_PERCENT, x, startY, intensity);
-                x += 4;
-            } else if (c >= '0' && c <= '9') {
-                draw3x5Rows(GlyphFontTables.DIGITS[c - '0'], x, startY, intensity);
-                x += 4;
+        final boolean bitmap = s.font == GlyphSettings.FONT_GRID || s.font == GlyphSettings.FONT_DOT;
+        final int[][] font = s.font == GlyphSettings.FONT_GRID ? GlyphFontTables.GRID_LARGE_DIGITS
+                : GlyphFontTables.DOT_LARGE_DIGITS;
+        final int width = bitmap ? 4 : 3;
+        final String digits = Integer.toString(level);
+        final int percentWidth = GlyphFontTables.PERCENT_WIDTH;
+        final int[] percentRows = s.font == GlyphSettings.FONT_DOT
+                ? GlyphFontTables.GLYPH_PERCENT_ROUND : GlyphFontTables.GLYPH_PERCENT_LARGE;
+        final int total = digits.length() * width + (digits.length() - 1) + 2 + percentWidth;
+        final int top = 9;
+        int x = (SIZE - total) / 2;
+        for (int i = 0; i < digits.length(); i++) {
+            int digit = digits.charAt(i) - '0';
+            drawBigGlyph(bitmap ? font[digit] : GlyphFontTables.DIGITS[digit], bitmap, x, top,
+                    digitsIntensity);
+            x += width + 1;
+        }
+        x += 1;
+        for (int row = 0; row < 7; row++) {
+            for (int col = 0; col < percentWidth; col++) {
+                if ((percentRows[row] & (1 << (percentWidth - 1 - col))) != 0) {
+                    drawPixel(x + col, top + row, digitsIntensity);
+                }
             }
         }
-    }
 
-    private static int measureCompactWidth(String text) {
-        int width = 0;
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (i > 0) width += 1;
-            width += (c == '.' || c == ':') ? 1 : 3;
+        // Progress line under the number: a dim track and a bright fill with a soft end.
+        int barIntensity = Math.round(s.brightness(s.battery > 0 ? s.battery : s.clock) * fade);
+        if (barIntensity <= 0) return;
+        int track = Math.max(1, Math.round(barIntensity * 0.14f));
+        final int barWidth = 15;
+        int barX = (SIZE - barWidth) / 2;
+        float filled = level / 100f * barWidth;
+        for (int i = 0; i < barWidth; i++) {
+            float amount = Math.max(0f, Math.min(1f, filled - i));
+            drawPixel(barX + i, 18, Math.round(track + (barIntensity - track) * amount));
         }
-        return width;
     }
 
-    private void draw3x5Rows(int[] rows, int startX, int startY, int intensity) {
-        for (int row = 0; row < 5; row++) {
-            for (int col = 0; col < 3; col++) {
-                if ((rows[row] & (1 << (2 - col))) != 0) {
-                    drawPixel(startX + col, startY + row, intensity);
+    /** One 7-row glyph: a native 4x7 bitmap, or a 3x5 digit stretched to 7 rows. */
+    private void drawBigGlyph(int[] rows, boolean bitmap, int startX, int startY, int intensity) {
+        for (int row = 0; row < 7; row++) {
+            if (bitmap) {
+                for (int col = 0; col < 4; col++) {
+                    if ((rows[row] & (1 << (3 - col))) != 0) {
+                        drawPixel(startX + col, startY + row, intensity);
+                    }
+                }
+            } else {
+                int source = Math.min(4, Math.round(row * 4f / 6f));
+                for (int col = 0; col < 3; col++) {
+                    if ((rows[source] & (1 << (2 - col))) != 0) {
+                        drawPixel(startX + col, startY + row, intensity);
+                    }
                 }
             }
         }
@@ -260,85 +284,54 @@ final class GlyphCompositeRenderer {
 
     // ---------------------------------------------------------------- battery
 
-    private void drawBatteryIcon(int level, boolean charging, double seconds) {
+    /**
+     * Draws any battery picture: the outline, then the cells filled up to the level (the last
+     * one partly, so the level reads smoothly), plus the charging effects: a highlight running
+     * over the filled cells, a breathing outline on the icon, and a slow pulse when full.
+     */
+    private void drawBattery(GlyphBatteryStyles.Layout layout, int level, boolean charging,
+            double seconds) {
         int intensity = s.brightness(s.battery);
         if (intensity <= 0) return;
-        int left = 8, right = 16, top = 14, bottom = 18;
-        int outline = intensity;
-        boolean full = charging && level >= 100;
+        int safeLevel = Math.max(0, Math.min(100, level));
+        boolean full = charging && safeLevel >= 100;
+
+        int outline = Math.round(intensity * layout.frameLevel);
         if (full) {
-            outline = fullChargePulseIntensity(intensity, seconds, 0.68f);
-        } else if (charging) {
+            outline = fullChargePulseIntensity(outline, seconds, 0.68f);
+        } else if (charging && layout.pulsingFrame) {
             int pulse = Math.round(35f
                     * (0.5f + 0.5f * (float) Math.sin(seconds * Math.PI * 2.0)));
-            outline = Math.min(255, intensity + pulse);
+            outline = Math.min(255, outline + pulse);
         }
-        for (int x = left; x <= right; x++) {
-            drawPixel(x, top, outline);
-            drawPixel(x, bottom, outline);
+        for (int[] pixel : layout.frame) {
+            drawPixel(pixel[0], pixel[1], outline);
         }
-        for (int y = top; y <= bottom; y++) {
-            drawPixel(left, y, outline);
-            drawPixel(right, y, outline);
-        }
-        drawPixel(17, 15, outline);
-        drawPixel(17, 16, outline);
-        drawPixel(17, 17, outline);
 
-        int filledColumns = Math.round(Math.max(0, Math.min(100, level)) / 100f * 7);
+        final int cellCount = layout.cells.length;
+        final float filledAmount = safeLevel / 100f * cellCount;
+        final int dim = Math.round(intensity * layout.track);
         if (full) {
             int fullIntensity = fullChargePulseIntensity(intensity, seconds, 0.76f);
-            for (int x = left + 1; x < right; x++) {
-                for (int y = 15; y <= 17; y++) {
-                    drawPixel(x, y, fullIntensity);
-                }
-            }
-            int contact = fullChargePulseIntensity(intensity, seconds, 0.84f);
-            drawPixel(17, 15, contact);
-            drawPixel(17, 16, contact);
-            drawPixel(17, 17, contact);
+            for (int[] cell : layout.cells) drawCell(cell, fullIntensity);
             return;
         }
-        for (int x = 0; x < filledColumns; x++) {
-            for (int y = 15; y <= 17; y++) {
-                drawPixel(left + 1 + x, y, intensity);
-            }
+        for (int i = 0; i < cellCount; i++) {
+            float amount = Math.max(0f, Math.min(1f, filledAmount - i));
+            drawCell(layout.cells[i], Math.round(dim + (intensity - dim) * amount));
         }
-        if (charging && filledColumns > 0) {
-            int shineColumn = (int) Math.floor(seconds * 3.0) % filledColumns;
-            int shine = Math.min(255, intensity + 80);
-            drawPixel(left + 1 + shineColumn, 15, shine);
-            drawPixel(left + 1 + shineColumn, 16, shine);
-            drawPixel(left + 1 + shineColumn, 17, shine);
+        if (charging) {
+            int filled = (int) Math.floor(filledAmount + 0.001f);
+            if (filled > 0) {
+                int shineCell = (int) Math.floor(seconds * 3.0) % filled;
+                drawCell(layout.cells[shineCell], Math.min(255, intensity + 80));
+            }
         }
     }
 
-    private void drawBatteryLevelLine(int level, boolean charging, double seconds) {
-        int intensity = s.brightness(s.battery);
-        if (intensity <= 0) return;
-        int dim = Math.round(intensity * 0.18f);
-        final int lineLeft = 8;
-        final int lineWidth = 9;
-        float pixelHeight = Math.max(0f, Math.min(100, level)) / 100f * lineWidth;
-        int filled = (int) Math.floor(pixelHeight);
-        float fractional = pixelHeight - filled;
-        for (int x = 0; x < lineWidth; x++) {
-            int pixelIntensity = x < filled ? intensity : dim;
-            if (x == filled && fractional > 0.001f) {
-                pixelIntensity = Math.max(dim, Math.round(intensity * fractional));
-            }
-            drawPixel(lineLeft + x, 18, pixelIntensity);
-        }
-        if (charging && level >= 100) {
-            int fullIntensity = fullChargePulseIntensity(intensity, seconds, 0.72f);
-            for (int x = 0; x < lineWidth; x++) {
-                drawPixel(lineLeft + x, 18, fullIntensity);
-            }
-            return;
-        }
-        if (charging && filled > 0) {
-            int shine = (int) Math.floor(seconds * 3.0) % filled;
-            drawPixel(lineLeft + shine, 18, Math.min(255, intensity + 80));
+    private void drawCell(int[] cell, int intensity) {
+        for (int i = 0; i + 1 < cell.length; i += 2) {
+            drawPixel(cell[i], cell[i + 1], intensity);
         }
     }
 
@@ -499,157 +492,257 @@ final class GlyphCompositeRenderer {
     // ----------------------------------------------------------- notification
 
     private void drawNotifications(FrameInput input) {
+        final float ending = input.notificationEndingProgress;
         if (input.notificationFlashAlpha > 0f) {
             int flash = s.brightness(s.flash);
             if (flash > 0) {
                 if (GlyphOverlayAnimations.isOverlayStyle(s.notificationStyle)) {
+                    int clockTop = input.showClock && s.brightness(s.clock) > 0
+                            ? (clockLarge ? 9 : 7) : -1;
                     overlayAnimations.draw(
                             s.notificationStyle,
                             overlaySurface,
                             flash,
                             input.notificationFlashAlpha,
-                            input.notificationEndingProgress,
+                            ending,
                             t,
                             s.notificationInvert,
                             s.notificationSmoothing == 1,
-                            s.clockGuard ? (clockLarge ? 9 : 7) : -1,
+                            s.clockGuard,
+                            clockTop,
                             clockLarge ? 15 : 11);
                 } else {
-                    drawNotificationFlash(
-                            Math.round(flash * input.notificationFlashAlpha),
-                            s.notificationStyle,
-                            input.notificationEndingProgress);
+                    drawNotificationFlash(flash, s.notificationStyle, ending,
+                            input.notificationFlashAlpha);
                 }
             }
         }
         if (input.notificationDotAlpha > 0f) {
-            drawQuietDots(input.notificationDotAlpha, input.notificationActiveCount);
+            // While the flash lands in the dot, the shape fades out as the dot fades in: the two
+            // are added, so the centre pixel glides from one to the other without a dip.
+            drawQuietDots(input.notificationDotAlpha, input.notificationActiveCount,
+                    input.notificationDotSpread, ending > 0f);
         }
     }
 
-    private void drawQuietDots(float dotAlpha, int activeCount) {
+    private void drawQuietDots(float dotAlpha, int activeCount, float spread, boolean crossfade) {
         int base = s.brightness(s.notification);
         if (base <= 0) return;
-        drawPixel(12, 4, Math.round(base * dotAlpha));
+        // Never "set": while a flash melts into the dot, the dot must not wipe out the pixel.
+        int centre = Math.round(base * dotAlpha);
+        if (crossfade) drawPixelAdd(12, 4, centre);
+        else drawPixelMax(12, 4, centre);
         // Subtle secondary dots when multiple unread notifications are waiting.
+        // They glide out of (or back into) the middle dot and sit exactly on LEDs 10 and 14 at 1.
         if (activeCount >= 2) {
+            float reach = 2f * Math.max(0f, Math.min(1f, spread));
             int side = Math.round(base * dotAlpha * 0.45f);
-            drawPixel(10, 4, side);
+            drawSideDot(12f - reach, side);
             if (activeCount >= 3) {
-                drawPixel(14, 4, side);
+                drawSideDot(12f + reach, side);
             }
         }
     }
 
-    private void drawNotificationFlash(int intensity, int style, float endingProgress) {
-        float cycle = (t % 1300L) / 1300f;
-        if (style == 3) { drawNotificationSpiral(intensity, cycle, endingProgress); return; }
-        if (style == 4) { drawNotificationDiagonal(intensity, cycle); return; }
-        if (style == 5) { drawNotificationCheckerboard(intensity, cycle, endingProgress > 0f); return; }
-        if (style == 6) { drawNotificationFigureEight(intensity, cycle, endingProgress > 0f); return; }
-        if (style == 1) { drawNotificationRadar(intensity, cycle); return; }
-        if (style == 2) { drawNotificationOrbit(intensity, cycle); return; }
+    /** A dot at a fractional column of row 4: its light is shared by the two nearest LEDs. */
+    private void drawSideDot(float x, int intensity) {
+        int left = (int) Math.floor(x + 0.0001f);
+        float part = Math.max(0f, x - left);
+        drawPixelMax(left, 4, Math.round(intensity * (1f - part)));
+        if (part > 0.001f) drawPixelMax(left + 1, 4, Math.round(intensity * part));
+    }
 
+    /** Amounts (0..1) of the seven small styles on the 3x3 cells around the dot, row by row. */
+    private final float[] flashCells = new float[9];
+
+    private static int flashCell(int dx, int dy) {
+        return (dy + 1) * 3 + (dx + 1);
+    }
+
+    private void lightFlashCell(int x, int y, float amount) {
+        int i = flashCell(x - 12, y - 4);
+        if (amount > flashCells[i]) flashCells[i] = amount;
+    }
+
+    /**
+     * The small styles live on the 3x3 pixels around the dot. When the flash ends the pattern
+     * gives way to a ring of eight points that flies into the middle pixel, so every style
+     * finishes the same way: it flows into the dot, and the dot itself lights up only after the
+     * ring has arrived (the caller adds it, see {@link GlyphOverlayAnimations#landingDotAlpha}).
+     *
+     * <p>The points are drawn at sub-pixel positions (their light is shared by the LEDs around
+     * them), so on 3x3 LEDs the motion is smooth instead of jumping between a few fixed rings, and
+     * the last position is exactly the dot's LED.
+     *
+     * @param alpha 0..1 while the pattern is born; ignored while it ends
+     */
+    private void drawNotificationFlash(int intensity, int style, float ending, float alpha) {
+        float cycle = (t % 1300L) / 1300f;
+        Arrays.fill(flashCells, 0f);
+        switch (style) {
+            case 1: patternRadar(cycle); break;
+            case 2: patternOrbit(cycle); break;
+            case 3: patternSpiral(cycle); break;
+            case 4: patternDiagonal(cycle); break;
+            case 5: patternCheckerboard(cycle); break;
+            case 6: patternFigureEight(cycle); break;
+            default: patternBreathing(cycle); break;
+        }
+
+        final boolean leaving = ending > 0f;
+        final float e = Math.max(0f, Math.min(1f, ending));
+        final float intro = leaving ? 1f : Math.max(0f, Math.min(1f, alpha));
+        // Pattern -> ring of points early in the ending; the ring is gone once the dot takes over.
+        final float handOver = smoothstep(0f, 0.25f, e);
+        final float land = GlyphOverlayAnimations.landingDotAlpha(e);
+        if (leaving) {
+            final float progress = Math.max(0f, Math.min(1f,
+                    (e - 0.04f) / (GlyphOverlayAnimations.ARRIVE - 0.04f)));
+            // Half linear, half eased: steady enough to read as one motion, gentle at both ends.
+            final float reach = 1f - 0.5f * (progress + smoothstep(0f, 1f, progress));
+            // The light concentrates as the points come together.
+            final float level = 0.8f * (1f + 0.6f * (1f - reach) * (1f - reach));
+            Arrays.fill(ringCells, 0f);
+            for (int oy = -1; oy <= 1; oy++) {
+                for (int ox = -1; ox <= 1; ox++) {
+                    if (ox == 0 && oy == 0) continue;
+                    splatFlashPoint(ox * reach, oy * reach, level);
+                }
+            }
+        }
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                int i = flashCell(dx, dy);
+                float amount = flashCells[i];
+                if (leaving) {
+                    amount = amount * (1f - handOver) + Math.min(1f, ringCells[i]) * handOver;
+                    amount *= 1f - land;
+                }
+                amount *= intro;
+                drawPixel(12 + dx, 4 + dy, Math.min(255, Math.round(intensity * amount)));
+            }
+        }
+    }
+
+    /** Amounts (0..1) of the ring of points that flies into the dot, on the same 3x3 cells. */
+    private final float[] ringCells = new float[9];
+
+    /** A point at a fractional offset from the dot: its light is shared by the four LEDs round it. */
+    private void splatFlashPoint(float ox, float oy, float level) {
+        int x0 = (int) Math.floor(ox + 0.0001f);
+        int y0 = (int) Math.floor(oy + 0.0001f);
+        float fx = Math.max(0f, ox - x0);
+        float fy = Math.max(0f, oy - y0);
+        addRingCell(x0, y0, level, (1f - fx) * (1f - fy));
+        addRingCell(x0 + 1, y0, level, fx * (1f - fy));
+        addRingCell(x0, y0 + 1, level, (1f - fx) * fy);
+        addRingCell(x0 + 1, y0 + 1, level, fx * fy);
+    }
+
+    private void addRingCell(int dx, int dy, float level, float weight) {
+        if (weight < 0.02f || dx < -1 || dx > 1 || dy < -1 || dy > 1) return;
+        int i = flashCell(dx, dy);
+        float v = level * Math.min(1f, weight * 1.6f);
+        if (v > ringCells[i]) ringCells[i] = v;
+    }
+
+    private static float smoothstep(float from, float to, float x) {
+        float v = Math.max(0f, Math.min(1f, (x - from) / (to - from)));
+        return v * v * (3f - 2f * v);
+    }
+
+    private void patternBreathing(float cycle) {
         float radius = 0.05f + 1.30f * (0.5f - 0.5f * (float) Math.cos(cycle * Math.PI * 2.0));
         float centerPulse = 0.78f + 0.22f * (0.5f + 0.5f * (float) Math.sin(t / 170.0));
         for (int dy = -1; dy <= 1; dy++) {
             for (int dx = -1; dx <= 1; dx++) {
                 float distance = (float) Math.sqrt(dx * dx + dy * dy);
                 float delta = distance - radius;
-                float ring = (float) Math.exp(-(delta * delta) / 0.13f);
-                float amount = ring * 0.78f;
+                float amount = (float) Math.exp(-(delta * delta) / 0.13f) * 0.78f;
                 if (dx == 0 && dy == 0) amount = Math.max(amount, 0.72f * centerPulse);
-                drawPixel(12 + dx, 4 + dy, Math.min(255, Math.round(intensity * amount)));
+                flashCells[flashCell(dx, dy)] = amount;
             }
         }
     }
 
-    private void drawNotificationRadar(int intensity, float cycle) {
+    private void patternRadar(float cycle) {
         float phase = cycle * (float) (Math.PI * 2.0);
         float pulse = 0.55f + 0.45f * (0.5f + 0.5f * (float) Math.sin(phase));
-        drawPixel(12, 4, Math.round(intensity * pulse));
+        lightFlashCell(12, 4, pulse);
         for (int i = 0; i < GlyphFontTables.NOTIFICATION_RADAR_POINTS.length; i++) {
             float local = 0.5f + 0.5f * (float) Math.sin(phase - i * 1.57f);
-            drawPixel(GlyphFontTables.NOTIFICATION_RADAR_POINTS[i][0],
+            lightFlashCell(GlyphFontTables.NOTIFICATION_RADAR_POINTS[i][0],
                     GlyphFontTables.NOTIFICATION_RADAR_POINTS[i][1],
-                    Math.round(intensity * (0.72f * Math.max(0f, local))));
+                    0.72f * Math.max(0f, local));
         }
     }
 
-    private void drawNotificationOrbit(int intensity, float cycle) {
+    private void patternOrbit(float cycle) {
         float position = cycle * 8f;
         for (int i = 0; i < GlyphFontTables.NOTIFICATION_ORBIT_POINTS.length; i++) {
             float distance = Math.abs(position - i);
             distance = Math.min(distance, 8f - distance);
-            float amount = 0.90f * (float) Math.exp(-distance * distance / 1.8f);
-            drawPixel(GlyphFontTables.NOTIFICATION_ORBIT_POINTS[i][0],
+            lightFlashCell(GlyphFontTables.NOTIFICATION_ORBIT_POINTS[i][0],
                     GlyphFontTables.NOTIFICATION_ORBIT_POINTS[i][1],
-                    Math.round(intensity * amount));
+                    0.90f * (float) Math.exp(-distance * distance / 1.8f));
         }
-        drawPixel(12, 4, Math.round(intensity * 0.32f));
+        lightFlashCell(12, 4, 0.32f);
     }
 
-    private void drawNotificationSpiral(int intensity, float cycle, float endingProgress) {
-        float position = cycle * GlyphFontTables.NOTIFICATION_SPIRAL_PATH.length;
-        float outerWeight = 1f - Math.max(0f, Math.min(1f, endingProgress));
-        for (int i = 0; i < GlyphFontTables.NOTIFICATION_SPIRAL_PATH.length; i++) {
+    private void patternSpiral(float cycle) {
+        int length = GlyphFontTables.NOTIFICATION_SPIRAL_PATH.length;
+        float position = cycle * length;
+        for (int i = 0; i < length; i++) {
             float distance = Math.abs(position - i);
-            distance = Math.min(distance, GlyphFontTables.NOTIFICATION_SPIRAL_PATH.length - distance);
-            float amount = outerWeight * (float) Math.exp(-distance * distance / 1.35f);
-            drawPixel(GlyphFontTables.NOTIFICATION_SPIRAL_PATH[i][0],
+            distance = Math.min(distance, length - distance);
+            lightFlashCell(GlyphFontTables.NOTIFICATION_SPIRAL_PATH[i][0],
                     GlyphFontTables.NOTIFICATION_SPIRAL_PATH[i][1],
-                    Math.round(intensity * amount));
-        }
-        if (endingProgress > 0f) {
-            float centerWeight = endingProgress * endingProgress * (3f - 2f * endingProgress);
-            drawPixel(12, 4, Math.round(intensity * centerWeight));
+                    (float) Math.exp(-distance * distance / 1.35f));
         }
     }
 
-    private void drawNotificationDiagonal(int intensity, float cycle) {
+    private void patternDiagonal(float cycle) {
         float position = 2f - 2f * (float) Math.cos(cycle * Math.PI * 2.0);
         for (int i = 0; i < GlyphFontTables.NOTIFICATION_DIAGONAL_POINTS.length; i++) {
             float distance = Math.abs(position - GlyphFontTables.NOTIFICATION_DIAGONAL_LEVELS[i]);
-            float amount = 0.96f * (float) Math.exp(-distance * distance / 0.70f);
-            drawPixel(GlyphFontTables.NOTIFICATION_DIAGONAL_POINTS[i][0],
+            lightFlashCell(GlyphFontTables.NOTIFICATION_DIAGONAL_POINTS[i][0],
                     GlyphFontTables.NOTIFICATION_DIAGONAL_POINTS[i][1],
-                    Math.round(intensity * amount));
+                    0.96f * (float) Math.exp(-distance * distance / 0.70f));
         }
     }
 
-    private void drawNotificationCheckerboard(int intensity, float cycle, boolean ending) {
-        if (ending) {
-            int corner = Math.round(intensity * 0.55f);
-            drawPixel(12, 4, intensity);
-            drawPixel(11, 3, corner);
-            drawPixel(13, 3, corner);
-            drawPixel(11, 5, corner);
-            drawPixel(13, 5, corner);
-            return;
-        }
+    private void patternCheckerboard(float cycle) {
         boolean primary = cycle < 0.5f;
         for (int dy = -1; dy <= 1; dy++) {
             for (int dx = -1; dx <= 1; dx++) {
                 boolean primaryCell = (dx + dy) % 2 == 0;
-                drawPixel(12 + dx, 4 + dy, primaryCell == primary ? intensity : 0);
+                flashCells[flashCell(dx, dy)] = primaryCell == primary ? 1f : 0f;
             }
         }
     }
 
-    private void drawNotificationFigureEight(int intensity, float cycle, boolean ending) {
-        if (ending) {
-            drawPixel(12, 4, Math.min(255, Math.round(intensity * 1.25f)));
-            return;
-        }
-        float position = cycle * GlyphFontTables.NOTIFICATION_FIGURE_EIGHT_PATH.length;
-        for (int i = 0; i < GlyphFontTables.NOTIFICATION_FIGURE_EIGHT_PATH.length; i++) {
+    private void patternFigureEight(float cycle) {
+        int length = GlyphFontTables.NOTIFICATION_FIGURE_EIGHT_PATH.length;
+        float position = cycle * length;
+        for (int i = 0; i < length; i++) {
             float distance = Math.abs(position - i);
-            distance = Math.min(distance, GlyphFontTables.NOTIFICATION_FIGURE_EIGHT_PATH.length - distance);
-            float amount = 0.94f * (float) Math.exp(-distance * distance / 1.05f);
-            drawPixel(GlyphFontTables.NOTIFICATION_FIGURE_EIGHT_PATH[i][0],
+            distance = Math.min(distance, length - distance);
+            lightFlashCell(GlyphFontTables.NOTIFICATION_FIGURE_EIGHT_PATH[i][0],
                     GlyphFontTables.NOTIFICATION_FIGURE_EIGHT_PATH[i][1],
-                    Math.round(intensity * amount));
+                    0.94f * (float) Math.exp(-distance * distance / 1.05f));
         }
+    }
+
+    private void drawPixelAdd(int x, int y, int intensity) {
+        if (!Phone3LedLayout.isValid(x, y)) return;
+        int i = y * SIZE + x;
+        pixels[i] = Math.min(255, pixels[i] + Math.max(0, intensity));
+    }
+
+    private void drawPixelMax(int x, int y, int intensity) {
+        if (!Phone3LedLayout.isValid(x, y)) return;
+        int i = y * SIZE + x;
+        pixels[i] = Math.max(pixels[i], Math.max(0, Math.min(255, intensity)));
     }
 
     private void drawPixel(int x, int y, int intensity) {

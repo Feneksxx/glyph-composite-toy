@@ -54,8 +54,38 @@ final class GlyphFontTables {
         {15,9,15,9,15}, {15,9,15,1,15}
     };
 
-    /** 3x5 '%' symbol for the status overlay. */
-    static final int[] GLYPH_PERCENT = {5, 1, 2, 4, 5};
+    /** Width of the '%' glyphs below in LEDs (they are all 7 LEDs tall). */
+    static final int PERCENT_WIDTH = 7;
+
+    /**
+     * 7x7 '%' for the long-press battery percent (default and grid fonts): two small hollow
+     * squares joined by a clean 45-degree slash, one LED between the slash and each square.
+     * Each row is a bit mask, the leftmost LED being the highest of the 7 bits.
+     * <pre>
+     * ###...#
+     * #.#..#.
+     * ###.#..
+     * ...#...
+     * ..#.###
+     * .#..#.#
+     * #...###
+     * </pre>
+     */
+    static final int[] GLYPH_PERCENT_LARGE = {113, 82, 116, 8, 23, 37, 71};
+
+    /**
+     * Same '%' with round rings (a diamond of 4 LEDs instead of a square), to match the dot font.
+     * <pre>
+     * .#....#
+     * #.#..#.
+     * .#..#..
+     * ...#...
+     * ..#..#.
+     * .#..#.#
+     * #....#.
+     * </pre>
+     */
+    static final int[] GLYPH_PERCENT_ROUND = {33, 82, 36, 8, 18, 37, 66};
 
     static final int[] VISUALIZER_BARS = {6, 8, 10, 12, 14, 16, 18};
     static final int[] VOLUME_Y_LEVELS = {12, 11, 13, 10, 14, 9, 15, 8, 16, 7, 17};

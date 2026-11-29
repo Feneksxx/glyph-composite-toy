@@ -137,9 +137,15 @@ public class GlyphNotificationListener extends NotificationListenerService {
         if (service != null) service.refreshActiveNotifications();
     }
 
-    /** Plays the notification animation without consulting app filters. */
-    static void showTestNotification() {
-        STATE.triggerTestNotification(System.currentTimeMillis());
+    /**
+     * Plays the notification animation of the given style without consulting app filters.
+     * The timing of the style (the overlay styles are slower than the small ones) is set here,
+     * before the test starts: the toy only learns it a frame later, which would give the first
+     * frames the timing of the previous style.
+     */
+    static void showTestNotification(int notificationStyle, long flashWindowMs) {
+        STATE.setOverlayTiming(GlyphOverlayAnimations.isOverlayStyle(notificationStyle));
+        STATE.triggerTestNotification(System.currentTimeMillis(), flashWindowMs);
     }
 
     /** Clears the active Glyph flash/dot locally (e.g. via long press) without cancelling system notifications. */
@@ -174,6 +180,22 @@ public class GlyphNotificationListener extends NotificationListenerService {
         return STATE.isDotVisibleAt(System.currentTimeMillis());
     }
 
+    static boolean isNotificationAnimating(long nowMs) {
+        return STATE.isAnimatingAt(nowMs);
+    }
+
+    static float notificationFlashAlpha(long nowMs) {
+        return STATE.flashAlphaAt(nowMs);
+    }
+
+    static float notificationEndingProgress(long nowMs) {
+        return STATE.endingProgressAt(nowMs);
+    }
+
+    static float notificationDotAlpha(long nowMs) {
+        return STATE.dotAlphaAt(nowMs);
+    }
+
     static float notificationFlashAlpha() {
         return STATE.flashAlphaAt(System.currentTimeMillis());
     }
@@ -188,5 +210,13 @@ public class GlyphNotificationListener extends NotificationListenerService {
 
     static int activeNotificationCount() {
         return STATE.activeCount();
+    }
+
+    static int notificationDotCount(long nowMs) {
+        return STATE.dotCountAt(nowMs);
+    }
+
+    static float notificationDotSpread(long nowMs) {
+        return STATE.dotSpreadAt(nowMs);
     }
 }

@@ -20,10 +20,6 @@ import java.util.TimeZone;
  * and throttles off-screen animated tiles inside scroll containers.
  */
 final class GlyphMatrixView extends View {
-    interface FrameListener {
-        void onFrameRendered(int[] pixels);
-    }
-
     private static final long FRAME_DELAY_MS = 50L;
     private static final long OFFSCREEN_POLL_MS = 250L;
 
@@ -41,6 +37,19 @@ final class GlyphMatrixView extends View {
         }
     }
 
+    /**
+     * The preview is only a picture for the person tuning the settings, so it does not follow the
+     * master brightness (the real glyphs do) and slightly lifts dim levels. Relative differences
+     * between clock / battery / volume stay visible, but the picture never goes murky.
+     */
+    private static final int[] LIFT = new int[256];
+    static {
+        for (int i = 0; i < 256; i++) {
+            LIFT[i] = Math.min(255, Math.round(255f * (float) Math.pow(i / 255f, 0.7)));
+        }
+    }
+
+    private final int[] shown = new int[Phone3LedLayout.PIXEL_COUNT];
     private final GlyphPreviewRenderer renderer = new GlyphPreviewRenderer();
     private final GlyphSettings baseSettings = new GlyphSettings();
     private final GlyphSettings effectiveSettings = new GlyphSettings();
@@ -48,7 +57,7 @@ final class GlyphMatrixView extends View {
     private final Paint platePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint ledPaint = new Paint();
     private final Rect visibleRect = new Rect();
-    private final long startMillis = SystemClock.uptimeMillis();
+    private long startMillis = SystemClock.uptimeMillis();
 
     private GlyphPreviewRenderer.Scene scene = GlyphPreviewRenderer.Scene.ALL;
     private int cropX;
@@ -62,13 +71,14 @@ final class GlyphMatrixView extends View {
     private int visualizerStyleOverride = -1;
     private int notificationStyleOverride = -1;
     private int smoothingOverride = -1;
+    private int batteryStyleOverride = -1;
+    private int batterySizeOverride = -1;
 
     private long clockMinute = Long.MIN_VALUE;
     private String clockText = "12:00";
     private String dateText = "01.01";
     private boolean running;
     private boolean prefsRegistered;
-    private FrameListener frameListener;
 
     private final SharedPreferences.OnSharedPreferenceChangeListener preferenceListener =
             (sharedPreferences, key) -> {
@@ -102,8 +112,15 @@ final class GlyphMatrixView extends View {
         platePaint.setColor(0xFF000000);
     }
 
-    void setFrameListener(FrameListener listener) {
-        this.frameListener = listener;
+    /** Restarts the animation timeline of the current scene from its beginning. */
+    void replay() {
+        startMillis = SystemClock.uptimeMillis();
+        invalidate();
+    }
+
+    void setLiveVolume(int current, int max) {
+        renderer.setLiveVolume(current, max);
+        invalidate();
     }
 
     void setScene(GlyphPreviewRenderer.Scene newScene) {
@@ -134,6 +151,12 @@ final class GlyphMatrixView extends View {
         smoothingOverride = smoothing;
     }
 
+    /** Shows this battery style and/or size instead of the saved ones (-1 keeps the saved one). */
+    void setBatteryOverrides(int style, int size) {
+        batteryStyleOverride = style;
+        batterySizeOverride = size;
+    }
+
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
         if (round) {
             int width = getDefaultSize(getSuggestedMinimumWidth(), widthSpec);
@@ -155,9 +178,7 @@ final class GlyphMatrixView extends View {
         int[] pixels = renderer.render(scene, effectiveSettings,
                 SystemClock.uptimeMillis() - startMillis, clockText, dateText);
 
-        if (frameListener != null) {
-            frameListener.onFrameRendered(pixels);
-        }
+        pixels = toDisplay(pixels);
 
         float originX, originY, pitch, led, firstLed;
         if (round) {
@@ -199,6 +220,20 @@ final class GlyphMatrixView extends View {
         }
     }
 
+    /** Removes the master brightness from the picture and lifts dim levels (copy, never in place). */
+    private int[] toDisplay(int[] frame) {
+        float overall = GlyphSettings.clampMaster(effectiveSettings.master)
+                / (float) GlyphSettings.MAX_BRIGHTNESS;
+        float gain = overall > 0f ? 1f / overall : 1f;
+        int n = Math.min(frame.length, shown.length);
+        for (int i = 0; i < n; i++) {
+            int v = frame[i];
+            if (v <= 0) { shown[i] = 0; continue; }
+            shown[i] = LIFT[Math.min(255, Math.round(v * gain))];
+        }
+        return shown;
+    }
+
     private void prepareEffectiveSettings() {
         effectiveSettings.master = baseSettings.master;
         effectiveSettings.clock = baseSettings.clock;
@@ -207,8 +242,11 @@ final class GlyphMatrixView extends View {
         effectiveSettings.battery = baseSettings.battery;
         effectiveSettings.notification = baseSettings.notification;
         effectiveSettings.flash = baseSettings.flash;
-        effectiveSettings.largeClock = baseSettings.largeClock;
-        effectiveSettings.compactCharging = baseSettings.compactCharging;
+        effectiveSettings.batteryStyle = batteryStyleOverride >= 0
+                ? batteryStyleOverride : baseSettings.batteryStyle;
+        effectiveSettings.batterySize = batterySizeOverride >= 0
+                ? batterySizeOverride : baseSettings.batterySize;
+        effectiveSettings.chargingLargeBattery = baseSettings.chargingLargeBattery;
         effectiveSettings.font = fontOverride >= 0 ? fontOverride : baseSettings.font;
         effectiveSettings.clockTimeFormat = baseSettings.clockTimeFormat;
         effectiveSettings.blinkColon = baseSettings.blinkColon;

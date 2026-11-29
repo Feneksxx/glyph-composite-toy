@@ -8,8 +8,10 @@ import java.util.Arrays;
  *
  * <p>Life cycle shared by every style: the shape is born out of the notification dot at
  * (12, 4), grows to full size, plays its loop, and when the flash ends it shrinks back and
- * melts into the same dot with a small spark. Lines are soft (sub-pixel positions plus a
- * glow), so motion never "jumps" from LED to LED.
+ * lands in the same dot. The dot stays dark while the shape is still travelling and lights up
+ * only once the shape has arrived ({@link #ARRIVE}), so the ending reads as "the animation
+ * turned into the dot". Lines are soft (sub-pixel positions plus a glow), so motion never
+ * "jumps" from LED to LED.
  *
  * <p>Where the animation touches pixels that are already lit (clock, battery, volume,
  * visualizer) it can invert them like a negative filter: lit pixels go dark and dark pixels
@@ -42,8 +44,28 @@ final class GlyphOverlayAnimations {
 
     /** Slower birth / return than the small styles, so the motion can be followed. */
     static final long ENTER_MS = 450L;
-    static final long TRANSITION_MS = 1400L;
-    static final long EXIT_MS = 1000L;
+    static final long TRANSITION_MS = 2200L;
+    static final long EXIT_MS = 1200L;
+
+    /**
+     * Part of the ending (0..1) after which the shape has arrived in the dot. Until then the dot
+     * is dark; after it the dot takes over. Shared by every notification style, by the real
+     * toy and by the in-app preview.
+     */
+    static final float ARRIVE = 0.75f;
+
+    /** Brightness of the quiet dot while the flash is ending: dark until the shape lands. */
+    static float landingDotAlpha(float ending) {
+        return smooth(ARRIVE, 1f, ending);
+    }
+
+    /**
+     * Where the side dots are while the flash ends (0 = in the middle dot, 1 = on their own
+     * LEDs): they leave the middle dot right after the shape has landed in it.
+     */
+    static float landingSpread(float ending) {
+        return smooth(ARRIVE, 1f, ending);
+    }
 
     static boolean isOverlayStyle(int style) {
         return style >= FIRST_STYLE && style < FIRST_STYLE + STYLE_COUNT;
@@ -54,8 +76,15 @@ final class GlyphOverlayAnimations {
     private static final float DOT_Y = 4f;
     private static final float CENTER = 12f;
     private static final float TWO_PI = (float) (Math.PI * 2.0);
-    /** Pixels per heart unit: the heart is about 18 LEDs wide and 16 tall. */
-    private static final float HEART_SCALE = 14.9f;
+    /** Pixels per heart unit: a small heart, about 7 LEDs wide and 6 tall, above the clock. */
+    private static final float HEART_SCALE = 5.3f;
+    /**
+     * Row of the heart's tip when it is full size. Low enough that a free row stays above the
+     * heart for its glow; a small clock (which starts at row 7) pulls it up so it never touches.
+     */
+    private static final float HEART_TIP_Y = 7.0f;
+    /** One heart cycle: a light runs once around the outline, the heart beats twice. */
+    private static final long HEART_CYCLE_MS = 2000L;
 
     /** Edge LEDs (a valid LED with a missing neighbour), ordered clockwise from the top. */
     private static final int[] RING_X;
@@ -103,10 +132,16 @@ final class GlyphOverlayAnimations {
     private boolean crisp;
     private int clockTop = -1;
     private int clockBottom = -1;
+    private float heartTip = HEART_TIP_Y;
 
     /** How much the animation is toned down over the clock text. */
     private static final float CLOCK_LIGHT_CUT = 0.55f;
     private static final float CLOCK_INVERT_CUT = 0.65f;
+    /** The heart passes completely "behind" the clock: nothing is drawn or inverted there. */
+    private static final float HEART_CLOCK_CUT = 1f;
+    private float guardReach = 1.6f;
+    private float lightCut = CLOCK_LIGHT_CUT;
+    private float invertCut = CLOCK_INVERT_CUT;
 
     /**
      * @param base   full brightness of the animation, 0..255
@@ -115,36 +150,46 @@ final class GlyphOverlayAnimations {
      * @param nowMs  any monotonic clock, animations loop on it
      * @param invert invert already lit pixels where the animation overlaps them
      * @param crisp  crisp smoothing (fewest LEDs) instead of the soft glow
-     * @param clockTop first and last LED row of the clock text; the animation is toned down
-     *               over the clock so the time stays readable. -1 switches this off
+     * @param clockGuardOn tone the animation down over the clock so the time stays readable
+     * @param clockTop first and last LED row of the clock text, or -1 when there is no clock.
+     *               Besides the guard it keeps the heart clear of the clock
      */
     void draw(int style, Surface surface, int base, float alpha, float ending, long nowMs,
-            boolean invert, boolean crisp, int clockTop, int clockBottom) {
+            boolean invert, boolean crisp, boolean clockGuardOn, int clockTop, int clockBottom) {
         this.crisp = crisp;
-        this.clockTop = clockTop;
+        this.clockTop = clockGuardOn ? clockTop : -1;
         this.clockBottom = clockBottom;
+        this.heartTip = clockTop >= 0 ? Math.min(HEART_TIP_Y, clockTop - 1f) : HEART_TIP_Y;
+        this.guardReach = style == STYLE_HEART ? 1.0f : 1.6f;
+        this.lightCut = style == STYLE_HEART ? HEART_CLOCK_CUT : CLOCK_LIGHT_CUT;
+        this.invertCut = style == STYLE_HEART ? HEART_CLOCK_CUT : CLOCK_INVERT_CUT;
         Arrays.fill(light, 0f);
         Arrays.fill(inv, 0f);
         final boolean leaving = ending > 0f;
         final float e = clamp01(ending);
         final float intro = leaving ? 1f : clamp01(alpha);
+        // How far the quiet dot has taken over: 0 until the shape has arrived in it.
+        final float landing = leaving ? landingDotAlpha(e) : 0f;
         // Size factor around the dot: 0 = a point in the dot, 1 = full size.
         final float size;
         if (leaving) {
-            float t = clamp01((e - 0.05f) / 0.77f);
+            float t = clamp01(e / ARRIVE);
             size = 1f - t * t * (3f - 2f * t);
         } else {
             size = style == STYLE_HEART ? easeOutBack(intro) : 1f - (float) Math.pow(1f - intro, 3.0);
         }
-        final float fade = leaving ? 1f - smooth(0.72f, 0.97f, e) : smooth(0f, 0.45f, intro);
+        // The shape keeps its full light all the way to the dot and only hands over after it.
+        final float fade = leaving ? 1f - landing : smooth(0f, 0.45f, intro);
+        // 0 = full size, 1 = a point in the dot: the light concentrates a little on arrival.
+        final float gather = leaving ? 1f - size : 0f;
+        // Effects that cross the inside of the matrix fade in and out instead of popping.
+        final float inner = leaving ? 1f - smooth(0f, 0.22f, e) : smooth(0.85f, 1f, intro);
         final float beat = beatFor(nowMs);
-        final boolean steady = !leaving && intro >= 1f;
 
         if (style == STYLE_HEART) {
-            if (crisp) drawHeartCrisp(size, fade, beat, leaving);
-            else drawHeart(size, fade, beat, leaving, e);
+            drawHeart(size, fade, gather, leaving, e, nowMs);
         } else {
-            drawRing(style, size, fade, beat, leaving, e, intro, steady, nowMs);
+            drawRing(style, size, fade, gather, beat, leaving, e, intro, inner, nowMs);
         }
         if (leaving) drawSpark(e);
 
@@ -154,8 +199,8 @@ final class GlyphOverlayAnimations {
             // Over the clock the animation passes "behind" the digits: weaker light and a
             // much weaker invert, so a digit may dim a little but never loses its shape.
             float guard = clockGuard(x, y);
-            float l = light[i] * (1f - CLOCK_LIGHT_CUT * guard);
-            float k = invert ? inv[i] * (1f - CLOCK_INVERT_CUT * guard) : 0f;
+            float l = light[i] * (1f - lightCut * guard);
+            float k = invert ? inv[i] * (1f - invertCut * guard) : 0f;
             if (l < 0.004f && k < 0.004f) continue;
             float add = base * l;
             float under = surface.get(x, y);
@@ -170,13 +215,13 @@ final class GlyphOverlayAnimations {
         if (clockTop < 0) return 0f;
         float dy = Math.max(Math.max(clockTop - y, y - clockBottom), 0);
         float dx = Math.max(Math.max(2 - x, x - 22), 0);
-        return clamp01(1.6f - dy) * clamp01(1.6f - dx);
+        return clamp01(guardReach - dy) * clamp01(guardReach - dx);
     }
 
     // ------------------------------------------------------------------- ring
 
-    private void drawRing(int style, float size, float fade, float beat, boolean leaving,
-            float e, float intro, boolean steady, long nowMs) {
+    private void drawRing(int style, float size, float fade, float gather, float beat,
+            boolean leaving, float e, float intro, float inner, long nowMs) {
         float headAngle = 0f;
         switch (style) {
             case STYLE_RING_HEARTBEAT:
@@ -186,30 +231,66 @@ final class GlyphOverlayAnimations {
             case STYLE_RING_FILL: fill(nowMs); break;
             default: headAngle = spin(nowMs); break;
         }
+        // The pattern settles into an even ring slowly, while the ring is already shrinking, so
+        // the ring never "flashes" at the start of the ending.
+        final float relax = leaving ? smooth(0f, 0.5f, e) : 0f;
+        // The light concentrates a little as the ring gets close to the dot.
+        final float boost = 1f + 0.33f * gather * gather;
         if (crisp) {
-            drawRingCrisp(style, size, fade, leaving, e, intro, steady, nowMs, headAngle);
+            drawRingCrisp(style, size, fade, boost, leaving, e, intro, inner, nowMs, headAngle);
             return;
         }
-        float relax = leaving ? smooth(0f, 0.2f, e) : 0f;
-        for (int i = 0; i < N; i++) {
-            float level = (ringLevel[i] + (0.75f - ringLevel[i]) * relax) * fade;
-            float x = DOT_X + (RING_X[i] - DOT_X) * size;
-            float y = DOT_Y + (RING_Y[i] - DOT_Y) * size;
-            splat(x, y, level);
+
+        // When the ring is very small, switch from individual splatted particles to a clean
+        // radial glow centered at the dot. This avoids the ugly pixel cluster that many
+        // overlapping splats create when they all land on the same 2x2 patch of LEDs.
+        // The crossfade begins when size drops below 0.35 (about 4 LEDs from the dot).
+        final float gatherGlow = leaving ? smooth(0.35f, 0.08f, size) : 0f;
+
+        if (gatherGlow < 0.995f) {
+            // Individual ring particles: their weight fades out as the glow takes over.
+            float particleWeight = 1f - gatherGlow;
+            for (int i = 0; i < N; i++) {
+                float level = Math.min(1f,
+                        (ringLevel[i] + (0.75f - ringLevel[i]) * relax) * fade * boost);
+                float x = DOT_X + (RING_X[i] - DOT_X) * size;
+                float y = DOT_Y + (RING_Y[i] - DOT_Y) * size;
+                splat(x, y, level * particleWeight);
+            }
         }
+
+        if (gatherGlow > 0.005f) {
+            // A clean radial glow that shrinks into the dot. Its radius tracks the ring size,
+            // but no smaller than half a pixel so the last frame is a smooth point, not a pop.
+            float glowRadius = Math.max(0.45f, size * 12f);
+            float peak = Math.min(1f, fade * boost) * gatherGlow;
+            for (int y = Math.max(0, (int)(DOT_Y - glowRadius - 1.5f));
+                 y <= Math.min(SIZE - 1, (int)(DOT_Y + glowRadius + 1.5f)); y++) {
+                for (int x = Math.max(0, (int)(DOT_X - glowRadius - 1.5f));
+                     x <= Math.min(SIZE - 1, (int)(DOT_X + glowRadius + 1.5f)); x++) {
+                    float dx = x - DOT_X;
+                    float dy = y - DOT_Y;
+                    float d = (float) Math.sqrt(dx * dx + dy * dy);
+                    float l = peak * (float) Math.exp(-(d * d) / (glowRadius * glowRadius * 0.45f));
+                    if (l < 0.004f) continue;
+                    plot(x, y, l, smooth(0.08f, 0.34f, l));
+                }
+            }
+        }
+
         bloom(style == STYLE_RING_HEARTBEAT ? 0.18f + 0.22f * beat : 0.30f);
 
-        if (!steady) return;
+        if (inner <= 0.01f) return;
         // Effects that cross the inside of the matrix, where the clock and other objects are.
         if (style == STYLE_RING_SPIN) {
-            stampWedge(headAngle, 0.95f, 0.24f * fade);
+            stampWedge(headAngle, 0.95f, 0.24f * fade * inner);
         } else if (style == STYLE_RING_HEARTBEAT) {
             float p = (nowMs % 1500L) / 1500f;
-            shockwave((p - 0.10f) / 0.55f, 0.95f);
-            shockwave((p - 0.30f) / 0.50f, 0.45f);
+            shockwave((p - 0.10f) / 0.55f, 0.95f * inner);
+            shockwave((p - 0.30f) / 0.50f, 0.45f * inner);
         } else if (style == STYLE_RING_FILL) {
             float q = (nowMs % 2400L) / 2400f;
-            shockwave((q - 0.70f) / 0.18f, 0.70f);
+            shockwave((q - 0.70f) / 0.18f, 0.70f * inner);
         }
     }
 
@@ -219,31 +300,62 @@ final class GlyphOverlayAnimations {
      * Crisp ring: every LED of the ring is a particle. While the shape is born or leaves, each
      * particle flies along a straight line to or from the dot with a short trail behind it;
      * in the loop the pattern itself (comet, beat, lights) carries the motion.
+     *
+     * <p>When the particles are very close to the dot (size &lt; 0.35), they crossfade into a
+     * clean radial glow so the ending reads as a smooth point that melts into the dot.
      */
-    private void drawRingCrisp(int style, float size, float fade, boolean leaving, float e,
-            float intro, boolean steady, long nowMs, float headAngle) {
-        // While growing or leaving, the pattern relaxes into an even ring so the shape reads.
-        float relax = leaving ? smooth(0f, 0.2f, e) : 1f - smooth(0.55f, 1f, intro);
+    private void drawRingCrisp(int style, float size, float fade, float boost, boolean leaving,
+            float e, float intro, float inner, long nowMs, float headAngle) {
+        // While growing the pattern starts as an even ring so the shape reads; while leaving it
+        // settles into one gradually.
+        float relax = leaving ? smooth(0f, 0.5f, e) : 1f - smooth(0.55f, 1f, intro);
         boolean moving = size < 0.995f;
         float dir = leaving ? 1f : -1f; // the trail lies behind the direction of travel
-        for (int i = 0; i < N; i++) {
-            float level = (ringLevel[i] + (0.6f - ringLevel[i]) * relax) * fade;
-            if (level < 0.02f) continue;
-            plotRounded(i, size, level);
-            if (moving) {
-                plotRounded(i, clamp01(size + dir * 0.07f), level * 0.40f);
-                plotRounded(i, clamp01(size + dir * 0.14f), level * 0.18f);
+
+        // Smooth crossfade from individual particles to a radial glow when very close to the dot.
+        final float gatherGlow = leaving ? smooth(0.35f, 0.08f, size) : 0f;
+
+        if (gatherGlow < 0.995f) {
+            float particleWeight = 1f - gatherGlow;
+            for (int i = 0; i < N; i++) {
+                float level = Math.min(1f,
+                        (ringLevel[i] + (0.6f - ringLevel[i]) * relax) * fade * boost);
+                if (level < 0.02f) continue;
+                plotRounded(i, size, level * particleWeight);
+                if (moving) {
+                    plotRounded(i, clamp01(size + dir * 0.07f), level * 0.40f * particleWeight);
+                    plotRounded(i, clamp01(size + dir * 0.14f), level * 0.18f * particleWeight);
+                }
             }
         }
-        if (!steady) return;
+
+        if (gatherGlow > 0.005f) {
+            // A tight radial glow that shrinks into the dot: one pixel radius converging smoothly.
+            float glowRadius = Math.max(0.4f, size * 12f);
+            float peak = Math.min(1f, fade * boost) * gatherGlow;
+            for (int y = Math.max(0, (int)(DOT_Y - glowRadius - 1.2f));
+                 y <= Math.min(SIZE - 1, (int)(DOT_Y + glowRadius + 1.2f)); y++) {
+                for (int x = Math.max(0, (int)(DOT_X - glowRadius - 1.2f));
+                     x <= Math.min(SIZE - 1, (int)(DOT_X + glowRadius + 1.2f)); x++) {
+                    float dx = x - DOT_X;
+                    float dy = y - DOT_Y;
+                    float d = (float) Math.sqrt(dx * dx + dy * dy);
+                    float l = peak * (float) Math.exp(-(d * d) / (glowRadius * glowRadius * 0.40f));
+                    if (l < 0.004f) continue;
+                    plot(x, y, l, smooth(0.08f, 0.34f, l));
+                }
+            }
+        }
+
+        if (inner <= 0.01f) return;
         if (style == STYLE_RING_SPIN) {
-            spokes(headAngle, fade);
+            spokes(headAngle, fade * inner);
         } else if (style == STYLE_RING_HEARTBEAT) {
             float p = (nowMs % 1500L) / 1500f;
-            thinWave((p - 0.10f) / 0.55f, 0.90f);
+            thinWave((p - 0.10f) / 0.55f, 0.90f * inner);
         } else if (style == STYLE_RING_FILL) {
             float q = (nowMs % 2400L) / 2400f;
-            thinWave((q - 0.70f) / 0.18f, 0.70f);
+            thinWave((q - 0.70f) / 0.18f, 0.70f * inner);
         }
     }
 
@@ -313,7 +425,8 @@ final class GlyphOverlayAnimations {
     private void chase(long nowMs) {
         final int lights = 12;
         float spacing = N / (float) lights;
-        float shift = (nowMs * 0.014f) % spacing;
+        // Use double to avoid float precision loss on large nowMs values, then cast.
+        float shift = (float) ((nowMs * 0.014) % (double) spacing);
         for (int i = 0; i < N; i++) {
             float behind = ((shift - i) % spacing + spacing) % spacing;
             float ahead = spacing - behind;
@@ -386,61 +499,70 @@ final class GlyphOverlayAnimations {
     // ------------------------------------------------------------------ heart
 
     /**
-     * A heart drawn from an exact distance function, so its line stays clean at any size. The
-     * line is soft and a little thicker towards the inside; only the line inverts what it
-     * crosses, the interior just carries a faint glow so the shape reads as a body.
+     * A small heart above the clock, in the free rows of the matrix, so neither the clock nor
+     * the battery can touch it. It grows out of the notification dot, beats (lub-dub: the body
+     * brightens, the heart swells a little and a soft halo flashes), a light runs round its
+     * outline, and when the flash ends it shrinks back into the dot.
+     *
+     * <p>The shape comes from an exact distance function, so the contour stays clean at any size
+     * and the beat never makes it jump from LED to LED.
      */
-    private void drawHeart(float size, float fade, float beat, boolean leaving, float e) {
-        float beatGrow = 1f + 0.06f * beat * (leaving ? 1f - smooth(0f, 0.2f, e) : 1f);
-        float scale = HEART_SCALE * size * beatGrow;
-        if (scale < 0.3f) return;
-        float cx = CENTER;
-        float cy = DOT_Y + (CENTER - DOT_Y) * size;
-        float line = (0.80f + 0.20f * beat) * fade;
-        // A small heart gets a thinner line and a fainter body, so it stays a clear shape.
-        float thin = Math.max(0.5f, Math.min(1f, size * 1.4f));
-        float fill = 0.10f * fade * thin;
+    private void drawHeart(float size, float fade, float gather, boolean leaving, float e,
+            long nowMs) {
+        final float q = (nowMs % HEART_CYCLE_MS) / (float) HEART_CYCLE_MS;
+        // Beat and runner fade in once the heart is grown and fade out as it starts to leave.
+        final float life = leaving ? 1f - smooth(0f, 0.25f, e) : smooth(0.7f, 1f, size);
+        final float beat = life * Math.min(1f, Math.max(gauss(q, 0.05f, 0.035f),
+                0.70f * gauss(q, 0.21f, 0.045f)));
+
+        // The resting shape (without beat) determines the layout and the heart's center.
+        final float rest = HEART_SCALE;
+        final float restScale = Math.max(0.03f, rest * size);
+        final float cx = CENTER;
+        // The heart grows from the dot at (12, 4); at full size its tip rests on heartTip.
+        final float restCy = DOT_Y + (heartTip - 0.552f * rest - DOT_Y) * size;
+
+        // Beat swells around the heart's area centroid (heart-unit py ≈ 0.65), so top lobes,
+        // sides, and lower V-slopes expand evenly in all directions instead of only top or bottom.
+        // Crisp has no outer glow halo, so it uses a slightly larger swell for symmetric edge motion.
+        final float full = rest * (1f + (crisp ? 0.14f : 0.11f) * beat);
+        final float scale = Math.max(0.03f, full * size);
+        // Shift cy (midpoint py = 0.552) so the pixel at py = 0.65 stays fixed during the beat.
+        final float cy = restCy + (0.65f - 0.552f) * (scale - restScale);
+        // The light concentrates a little as the heart gets close to the dot.
+        final float boost = 1f + 0.9f * gather * gather;
+
+        final float headAngle = q * TWO_PI;
+        final float body = 0.38f + 0.42f * beat;
+        final float rimRest = 0.30f + 0.20f * beat;
+
         for (int y = 0; y < SIZE; y++) {
             for (int x = 0; x < SIZE; x++) {
                 // Heart units: tip at the bottom, about 1.2 wide and 1.1 high.
-                float distance = heartDistance((x - cx) / scale, (cy - y) / scale + 0.552f) * scale;
-                float d = distance / thin;
-                float outer = (float) Math.exp(-d * d / 0.45f);
-                float innerBand = d < 0f
-                        ? (float) Math.exp(-(d + 1.1f) * (d + 1.1f) / 0.9f) : 0f;
-                float edge = line * Math.max(outer, 0.85f * innerBand);
-                float inside = clamp01(0.5f - distance / 1.4f);
-                float l = Math.max(edge, fill * inside);
+                float sd = heartDistance((x - cx) / scale, (cy - y) / scale + 0.552f) * scale;
+                if (sd > 3.2f) continue;
+
+                float inside = crisp ? smooth(0.5f, -0.5f, sd) : clamp01(0.5f - sd / 1.1f);
+                float rim = crisp ? smooth(0.85f, 0.35f, Math.abs(sd + 0.2f))
+                        : (float) Math.exp(-(sd + 0.3f) * (sd + 0.3f) / 0.55f);
+
+                float runner = 0f;
+                if (life > 0f && rim > 0.05f) {
+                    float angle = (float) Math.atan2(x - cx, cy - y);
+                    if (angle < 0f) angle += TWO_PI;
+                    float behind = ((headAngle - angle) % TWO_PI + TWO_PI) % TWO_PI;
+                    runner = behind < TWO_PI - 0.25f
+                            ? (float) Math.exp(-behind / 0.85f)
+                            : 1f - (behind - (TWO_PI - 0.25f)) / 0.25f; // bright tip of the light
+                    runner *= life;
+                }
+
+                float l = Math.max(body * inside, Math.min(1f, rimRest + 0.85f * runner) * rim);
+                if (!crisp && sd > 0f) {
+                    l = Math.max(l, 0.34f * beat * (float) Math.exp(-sd * sd / 1.8f));
+                }
+                l = Math.min(1f, l * fade * boost);
                 if (l < 0.004f) continue;
-                plot(x, y, l, smooth(0.08f, 0.34f, edge));
-            }
-        }
-    }
-
-    /**
-     * Crisp heart: a one-pixel outline, no body. It beats by brightness only, so the contour
-     * never jumps between LEDs; while it grows or shrinks a fainter echo follows it.
-     */
-    private void drawHeartCrisp(float size, float fade, float beat, boolean leaving) {
-        float line = (0.70f + 0.30f * beat) * fade;
-        heartLine(size, line);
-        if (size < 0.995f) {
-            float dir = leaving ? 1f : -1f;
-            heartLine(Math.max(0f, size + dir * 0.08f), line * 0.32f);
-        }
-    }
-
-    private void heartLine(float size, float level) {
-        float scale = HEART_SCALE * size;
-        if (scale < 0.3f) return;
-        float cy = DOT_Y + (CENTER - DOT_Y) * size;
-        for (int y = 0; y < SIZE; y++) {
-            for (int x = 0; x < SIZE; x++) {
-                float distance = Math.abs(
-                        heartDistance((x - CENTER) / scale, (cy - y) / scale + 0.552f) * scale);
-                if (distance >= 0.85f) continue;
-                float l = level * smooth(0.85f, 0.35f, distance);
-                if (l < 0.01f) continue;
                 plot(x, y, l, smooth(0.08f, 0.34f, l));
             }
         }
@@ -463,14 +585,35 @@ final class GlyphOverlayAnimations {
         return px > py ? d : -d;
     }
 
-    /** A small flash around the dot at the moment the shape reaches it. */
+    /**
+     * A gentle glow around the dot at the moment the shape lands in it: a soft halo that
+     * slowly expands outward and fades, so the landing reads as a calm exhale rather than
+     * a burst. Peaks well after the shape arrives and dies out very smoothly.
+     */
     private void drawSpark(float e) {
-        float spark = smooth(0.72f, 0.88f, e) * (1f - smooth(0.88f, 1f, e));
+        // Wider, slower envelope: fade-in starts earlier, fade-out is longer
+        float sparkIn = smooth(ARRIVE - 0.12f, ARRIVE + 0.06f, e);
+        float sparkOut = 1f - smooth(ARRIVE + 0.06f, 1f, e);
+        float spark = sparkIn * sparkOut;
+        // Extra cubic softening so the peak is rounded, not a sharp triangle
+        spark = spark * spark * (3f - 2f * spark);
         if (spark <= 0f) return;
-        plot(11, 4, 0.75f * spark, 0f);
-        plot(13, 4, 0.75f * spark, 0f);
-        plot(12, 3, 0.75f * spark, 0f);
-        plot(12, 5, 0.75f * spark, 0f);
+        // The halo expands slowly from the dot outward.
+        float expand = smooth(ARRIVE - 0.06f, 1f, e);
+        float radius = 0.2f + expand * 1.2f;
+        for (int y = Math.max(0, (int)(DOT_Y - 3)); y <= Math.min(SIZE - 1, (int)(DOT_Y + 3)); y++) {
+            for (int x = Math.max(0, (int)(DOT_X - 3)); x <= Math.min(SIZE - 1, (int)(DOT_X + 3)); x++) {
+                if (x == (int) DOT_X && y == (int) DOT_Y) continue; // skip the dot itself
+                float dx = x - DOT_X;
+                float dy = y - DOT_Y;
+                float d = (float) Math.sqrt(dx * dx + dy * dy);
+                // Wider Gaussian ring profile for softer edges
+                float ring = (float) Math.exp(-((d - radius) * (d - radius)) / 0.55f);
+                float l = 0.20f * spark * ring;
+                if (l < 0.004f) continue;
+                plot(x, y, l, 0f);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- helpers
